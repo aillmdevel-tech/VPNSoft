@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -130,6 +131,9 @@ func (r *router) authorizeFlow(conn net.Conn, methods []byte) (string, bool) {
 }
 
 func (r *router) dialUpstream(ctx context.Context, p profile, target string) (net.Conn, error) {
+	if _, ok := r.appEngines[p.ID]; ok {
+		return p.dialAuthenticated(ctx, target, r.appSecret)
+	}
 	if r.policy != nil {
 		return p.dialAuthenticated(ctx, target, r.policy.Secret)
 	}
@@ -222,7 +226,99 @@ func printProtectedServers(manifest string) error {
 	return json.NewEncoder(os.Stdout).Encode(names)
 }
 
+var errNoProtectedRoutes = errors.New("no compatible authenticated VPN routes")
+
 func prepareProtectedProfiles(dir string, all []profile, secret string) ([]profile, map[string]string, string, error) {
+	return stageProtectedRoutes(dir, all, secret, false)
+}
+
+// Rebuild the Naive configuration from a single pinned upstream. Never inherit
+// imported routing rules, alternative outbounds, DNS, listeners or dial options.
+func protectedNaive(dir string, p profile, secret string) (map[string]any, string, bool) {
+	if p.Kind != "naive" || !profileID.MatchString(p.ID) {
+		return nil, "", false
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, p.ID+".json"))
+	var doc struct {
+		Outbounds []struct {
+			Type, Server, Username, Password string
+			Port                             int `json:"server_port"`
+			TLS                              struct {
+				Enabled, Insecure bool
+				Name              string `json:"server_name"`
+				Certificate       []string
+			}
+		}
+	}
+	if err != nil || json.Unmarshal(raw, &doc) != nil || len(doc.Outbounds) != 1 {
+		return nil, "", false
+	}
+	out := doc.Outbounds[0]
+	ip, err := netip.ParseAddr(out.Server)
+	if err != nil || !ip.IsGlobalUnicast() || ip.IsPrivate() || out.Type != "naive" || out.Port < 1 || out.Port > 65535 ||
+		!out.TLS.Enabled || out.TLS.Insecure || out.TLS.Name == "" || out.Username == "" || out.Password == "" {
+		return nil, "", false
+	}
+	tls := map[string]any{"enabled": true, "server_name": out.TLS.Name}
+	if len(out.TLS.Certificate) > 0 {
+		tls["certificate"] = out.TLS.Certificate
+	}
+	return map[string]any{
+		"inbounds":  []map[string]any{{"type": "socks", "listen": "127.0.0.1", "listen_port": p.Port, "users": []map[string]string{{"username": "route", "password": secret}}}},
+		"outbounds": []map[string]any{{"type": "naive", "tag": "vpn", "server": ip.String(), "server_port": out.Port, "username": out.Username, "password": out.Password, "tls": tls, "quic": true}},
+		"route":     map[string]string{"final": "vpn"},
+	}, ip.String(), true
+}
+
+// Build a single remote Mieru profile with local authentication. Ignore all
+// imported listeners, forwarding rules, and optional upstream SOCKS proxies.
+func protectedMieru(dir string, p profile, secret string) (map[string]any, string, bool) {
+	if p.Kind != "mieru" || !profileID.MatchString(p.ID) {
+		return nil, "", false
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, p.ID+".json"))
+	var doc struct {
+		ActiveProfile string
+		Profiles      []struct {
+			ProfileName string
+			User        struct{ Name, Password string }
+			Servers     []struct {
+				IPAddress    string
+				PortBindings []struct {
+					Port     int
+					Protocol string
+				}
+			}
+		}
+	}
+	if err != nil || json.Unmarshal(raw, &doc) != nil {
+		return nil, "", false
+	}
+	for _, profile := range doc.Profiles {
+		if profile.ProfileName != doc.ActiveProfile || len(profile.Servers) != 1 || profile.User.Name == "" || profile.User.Password == "" {
+			continue
+		}
+		srv := profile.Servers[0]
+		ip, err := netip.ParseAddr(srv.IPAddress)
+		if err != nil || !ip.IsGlobalUnicast() || ip.IsPrivate() || len(srv.PortBindings) != 1 {
+			continue
+		}
+		b := srv.PortBindings[0]
+		if b.Port < 1 || b.Port > 65535 || (b.Protocol != "TCP" && b.Protocol != "UDP") {
+			continue
+		}
+		return map[string]any{
+			"activeProfile": "remote", "profiles": []any{map[string]any{"profileName": "remote",
+				"user":    map[string]string{"name": profile.User.Name, "password": profile.User.Password},
+				"servers": []any{map[string]any{"ipAddress": ip.String(), "portBindings": []any{map[string]any{"port": b.Port, "protocol": b.Protocol}}}}}},
+			"socks5Port": p.Port, "socks5ListenLAN": false, "socks5Authentication": []any{map[string]string{"user": "route", "password": secret}},
+			"loggingLevel": "WARN", "advancedSettings": map[string]bool{"noCheckUpdate": true},
+		}, ip.String(), true
+	}
+	return nil, "", false
+}
+
+func stageProtectedRoutes(dir string, all []profile, secret string, macApps bool) ([]profile, map[string]string, string, error) {
 	out, err := os.MkdirTemp(filepath.Dir(dir), "protected-engines-")
 	if err != nil {
 		return nil, nil, "", err
@@ -237,16 +333,31 @@ func prepareProtectedProfiles(dir string, all []profile, secret string) ([]profi
 	var supported []profile
 	for _, p := range all {
 		upstream, server, valid := usableXray(dir, p)
-		if !valid {
+		if !valid && !(macApps && (p.Kind == "naive" || p.Kind == "mieru")) {
 			continue
+		}
+		settings := map[string]any{"auth": "password", "accounts": []map[string]string{{"user": "route", "pass": secret}}}
+		if runtime.GOOS == "android" && macApps {
+			settings["udp"] = true
+			settings["ip"] = "127.0.0.1"
 		}
 		config := map[string]any{
 			"log": map[string]any{"loglevel": "warning"},
 			"inbounds": []map[string]any{{
 				"listen": "127.0.0.1", "port": p.Port, "protocol": "socks",
-				"settings": map[string]any{"auth": "password", "accounts": []map[string]string{{"user": "route", "pass": secret}}},
+				"settings": settings,
 			}},
 			"outbounds": []fixedOutbound{upstream},
+		}
+		if !valid {
+			if p.Kind == "mieru" {
+				config, server, valid = protectedMieru(dir, p, secret)
+			} else {
+				config, server, valid = protectedNaive(dir, p, secret)
+			}
+			if !valid {
+				continue
+			}
 		}
 		data, err := json.Marshal(config)
 		if err != nil {
@@ -259,7 +370,7 @@ func prepareProtectedProfiles(dir string, all []profile, secret string) ([]profi
 		supported = append(supported, p)
 	}
 	if len(supported) == 0 {
-		return nil, nil, "", errors.New("no compatible authenticated VPN routes")
+		return nil, nil, "", errNoProtectedRoutes
 	}
 	clean = false
 	return supported, servers, out, nil

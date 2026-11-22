@@ -158,19 +158,29 @@ public final class MainActivity extends Activity {
             int checked=Boolean.compare(selected.contains(two),selected.contains(one));
             return checked!=0?checked:installed.get(one).compareToIgnoreCase(installed.get(two));
         });
-        String[] labels=new String[packages.size()];
-        boolean[] checked=new boolean[packages.size()];
-        for(int i=0;i<packages.size();i++){
-            labels[i]=installed.get(packages.get(i));checked[i]=selected.contains(packages.get(i));
-        }
-        android.widget.TextView intro=new android.widget.TextView(this);
+        android.widget.LinearLayout header=new android.widget.LinearLayout(this);
+        header.setOrientation(android.widget.LinearLayout.VERTICAL);
         int pad=(int)(20*getResources().getDisplayMetrics().density);
-        intro.setPadding(pad,pad,pad,pad/2);
-        intro.setText(RouteLanguage.text("Только через VPN\n\nВыбранные приложения используют текущий сервер. При отключении «Маршрут» блокирует их трафик. Остальные приложения используют обычную сеть. С пустым списком VPN работает для всего телефона.\n\nДля защиты при остановке самого «Маршрута» включите системную блокировку Android. Она действует на весь телефон."));
-        new AlertDialog.Builder(this).setCustomTitle(intro)
-            .setMultiChoiceItems(labels,checked,(dialog,index,on)->{
-                if(on)selected.add(packages.get(index));else selected.remove(packages.get(index));
-            })
+        header.setPadding(pad,pad,pad,0);
+        android.widget.TextView title=new android.widget.TextView(this);
+        title.setText(RouteLanguage.text("Привязка приложений"));
+        title.setTextSize(20);
+        header.addView(title);
+        android.widget.TextView intro=new android.widget.TextView(this);
+        intro.setPadding(0,pad/2,0,pad/2);
+        intro.setText(RouteLanguage.text("Выбранные приложения используют VPN любого сервера. Пока работает служба, при отключении VPN их трафик блокируется. При пустом списке VPN действует для всего телефона."));
+        header.addView(intro);
+        android.widget.EditText search=new android.widget.EditText(this);
+        search.setSingleLine();
+        search.setHint(RouteLanguage.text("Название или пакет приложения"));
+        header.addView(search);
+        android.widget.TextView count=new android.widget.TextView(this);
+        count.setPadding(0,pad/4,0,pad/4);
+        header.addView(count);
+        List<String> visible=new ArrayList<>();
+        android.widget.ArrayAdapter<String> rows=new android.widget.ArrayAdapter<>(this,android.R.layout.simple_list_item_multiple_choice);
+        AlertDialog dialog=new AlertDialog.Builder(this).setCustomTitle(header)
+            .setAdapter(rows,null)
             .setPositiveButton(RouteLanguage.text("Сохранить"),(d,w)->{
                 if(selected.equals(AppProtection.packages(this)))return;
                 if(selected.isEmpty()) {applyProtection(selected);return;}
@@ -180,8 +190,40 @@ public final class MainActivity extends Activity {
                     else applyProtection(selected);
                 });
             })
-            .setNeutralButton("VPN Android",(d,w)->startActivity(new Intent(Settings.ACTION_VPN_SETTINGS)))
-            .setNegativeButton(RouteLanguage.text("Отмена"),null).show();
+            .setNegativeButton(RouteLanguage.text("Отмена"),null).create();
+        dialog.getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
+        dialog.show();
+        android.widget.ListView list=dialog.getListView();
+        list.setChoiceMode(android.widget.ListView.CHOICE_MODE_MULTIPLE);
+        Runnable updateCount=()->count.setText((visible.isEmpty()?RouteLanguage.text("Ничего не найдено")+" · ":"")
+            +RouteLanguage.text("Выбрано приложений: ")+selected.size());
+        Runnable filter=()->{
+            String query=search.getText().toString().trim().toLowerCase(java.util.Locale.ROOT);
+            visible.clear();
+            rows.setNotifyOnChange(false);
+            rows.clear();
+            list.clearChoices();
+            for(String pkg:packages){
+                String label=installed.get(pkg);
+                if(!label.toLowerCase(java.util.Locale.ROOT).contains(query) && !pkg.toLowerCase(java.util.Locale.ROOT).contains(query))continue;
+                visible.add(pkg);
+                rows.add(label);
+            }
+            rows.notifyDataSetChanged();
+            for(int i=0;i<visible.size();i++)list.setItemChecked(i,selected.contains(visible.get(i)));
+            updateCount.run();
+        };
+        list.setOnItemClickListener((parent,view,index,id)->{
+            String pkg=visible.get(index);
+            if(list.isItemChecked(index))selected.add(pkg);else selected.remove(pkg);
+            updateCount.run();
+        });
+        search.addTextChangedListener(new android.text.TextWatcher(){
+            public void beforeTextChanged(CharSequence s,int start,int count,int after){}
+            public void onTextChanged(CharSequence s,int start,int before,int count){filter.run();}
+            public void afterTextChanged(android.text.Editable s){}
+        });
+        filter.run();
     }
 
     private static final int PROTECT=48;
@@ -318,7 +360,8 @@ public final class MainActivity extends Activity {
     }
 
     void activate(String code) {
-        if (!Provisioning.ENABLED) return;
+        final String provider = Provisioning.provider(this);
+        if (provider.isEmpty()) { journey.result(false, RouteLanguage.text("Укажите провайдера в настройках")); return; }
         if(activating || TunnelService.running() || !code.matches("[0-9]{6}")){
             journey.result(false, RouteLanguage.text("Введите шесть цифр при отключённом VPN."));
             return;
@@ -329,7 +372,7 @@ public final class MainActivity extends Activity {
             boolean success = false;
             HttpsURLConnection connection = null;
             try {
-                connection = Provisioning.request(this, code);
+                connection = Provisioning.request(this, provider, code);
                 int result = connection.getResponseCode();
                 switch (result) {
                     case 200:

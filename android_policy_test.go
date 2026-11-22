@@ -2,8 +2,12 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -51,5 +55,30 @@ func TestPinnedApplicationCannotFallBackToDirectOrAnotherServer(t *testing.T) {
 	conn, err := r.dialPolicy(context.Background(), "127.0.0.1:22", "192.0.2.25")
 	if conn != nil || err == nil || err.Error() != "no reachable upstream" {
 		t.Fatalf("unexpected fallback result: %v", err)
+	}
+}
+
+func TestProtectedMieruRebuildsSingleRemote(t *testing.T) {
+	d := t.TempDir()
+	profile := profile{ID: "sample", Port: 23451, Kind: "mieru"}
+	input := `{"activeProfile":"p","profiles":[{"profileName":"p","user":{"name":"fixture","password":"fixture"},"servers":[{"ipAddress":"192.0.2.4","portBindings":[{"protocol":"TCP","port":23452}]}]}],"socks5ListenLAN":true,"httpProxyPort":9001,"extra":"untrusted"}`
+	for _, tc := range []struct {
+		host  string
+		valid bool
+	}{{"192.0.2.4", true}, {"127.0.0.1", false}, {"192.168.1.1", false}} {
+		if err := os.WriteFile(filepath.Join(d, profile.ID+".json"), []byte(strings.Replace(input, "192.0.2.4", tc.host, 1)), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, host, ok := protectedMieru(d, profile, "session-local")
+		if ok != tc.valid {
+			t.Fatalf("unexpected validation for %s", tc.host)
+		}
+		if !ok {
+			continue
+		}
+		raw, _ := json.Marshal(cfg)
+		if host != tc.host || cfg["socks5ListenLAN"] != false || cfg["socks5Port"] != 23451 || !strings.Contains(string(raw), `"socks5Authentication":[{"password":"session-local","user":"route"}]`) || strings.Contains(string(raw), "httpProxyPort") || strings.Contains(string(raw), "untrusted") {
+			t.Fatal("unsafe protected profile")
+		}
 	}
 }

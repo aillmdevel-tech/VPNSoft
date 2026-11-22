@@ -1,0 +1,13 @@
+/var/log/nginx/route/downloads.log {
+    daily
+    rotate 90
+    maxsize 5M
+    missingok
+    notifempty
+    compress
+    delaycompress
+    create 0640 www-data route-dist
+    postrotate
+        /usr/sbin/nginx -s reopen >/dev/null 2>&1
+    endscript
+}

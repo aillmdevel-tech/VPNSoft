@@ -155,6 +155,24 @@ func profileHost(dir string, p profile) string {
 	return ""
 }
 
+func enabledProfiles(dir string, profiles []profile, disabled []string) []profile {
+	blocked := make(map[string]bool, len(disabled))
+	for _, key := range disabled {
+		blocked[key] = true
+	}
+	enabled := make([]profile, 0, len(profiles))
+	for _, p := range profiles {
+		key := "profile:" + p.ID
+		if host := profileHost(dir, p); host != "" {
+			key = "host:" + host
+		}
+		if !blocked[key] && !(p.Hidden && blocked["profile:"+p.ID]) {
+			enabled = append(enabled, p)
+		}
+	}
+	return enabled
+}
+
 func printCatalog(path string) error {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -169,6 +187,11 @@ func printCatalog(path string) error {
 	for _, p := range spec.Profiles {
 		if !profileID.MatchString(p.ID) {
 			continue
+		}
+		if distributionChannel == "play" {
+			if _, _, valid := safePlayProfile(dir, p); !valid {
+				continue
+			}
 		}
 		host := profileHost(dir, p)
 		_, _, protected := usableXray(dir, p)

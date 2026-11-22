@@ -23,7 +23,7 @@
   const forward=direction(45,28);
   const right=unit(cross([0,1,0],forward));
   // The columns transform a direction from the screen to the globe.
-  const home=[right,cross(forward,right),forward].flat();
+  const home=[...right,...cross(forward,right),...forward];
   function project(camera,lat,lon) {
     const [x,y,z]=direction(lat,lon);
     return [
@@ -46,8 +46,8 @@
     const right=[1-2*(y*y+z*z),2*(x*y+w*z),2*(x*z-w*y)];
     const up=[2*(x*y-w*z),1-2*(x*x+z*z),2*(y*z+w*x)];
     const forward=[2*(x*z+w*y),2*(y*z-w*x),1-2*(x*x+y*y)];
-    return [right,up,forward].flatMap(([a,b,c]) =>
-      [0,1,2].map(i => a*camera[i]+b*camera[i+3]+c*camera[i+6]));
+    return [].concat(...[right,up,forward].map(([a,b,c]) =>
+      [0,1,2].map(i => a*camera[i]+b*camera[i+3]+c*camera[i+6])));
   }
 
   // NOAA fractional-year approximation. Longitude is positive eastwards.
@@ -137,7 +137,7 @@
   }
 
   function feltTexture(ready) {
-    const source=window.RouteMotionTextures?.home;
+    const source=window.RouteMotionTextures && window.RouteMotionTextures.home;
     if (!source) return;
     const art=new Image();
     art.onload=() => {
@@ -405,19 +405,18 @@
     const size=canvas.width=canvas.height=384;
     const ctx=canvas.getContext("2d");
     const buffer=ctx.createImageData(size,size);
-    const screen=Array.from({length:size},(_,y)=>{
+    const screen=[];
+    for (let y=0; y<size; y++) {
       const up=(sphere.y-(y+.5)/size)/sphere.r;
-      const row=[];
       for (let x=0; x<size; x++) {
         const right=((x+.5)/size-sphere.x)/sphere.r, distance=right*right+up*up;
         if (distance>=1) continue;
-        row.push([4*(y*size+x),right,up,Math.sqrt(1-distance),clamp((1-distance)*92,0,1)]);
+        screen.push([4*(y*size+x),right,up,Math.sqrt(1-distance),clamp((1-distance)*92,0,1)]);
       }
-      return row;
-    }).flat();
+    }
     return (camera,felt,sun,snow) => {
       const data=buffer.data;
-      const tile = felt?.size || 1;
+      const tile = (felt && felt.size) || 1;
       const coord=(value,offset=0) => {
         const shifted=value*1.96+offset;
         return Math.floor((shifted-Math.floor(shifted))*tile);
@@ -495,9 +494,12 @@
     const overlay=markers.getContext("2d");
     let camera=home, zoom=1;
     let canvas=element, paint, felt;
+    const legacy=!CSS.supports("aspect-ratio","1");
     const detail=Math.min(1536,Math.max(768,Math.round(canvas.clientWidth*(window.devicePixelRatio||1)*1.5)));
     canvas.width=canvas.height=detail;
-    try { paint=gpu(canvas,sample); } catch {}
+    if (!legacy) {
+      try { paint=gpu(canvas,sample); } catch (error) {}
+    }
     function fallback() {
       const replacement=canvas.cloneNode(false);
       canvas.replaceWith(replacement);
@@ -510,6 +512,30 @@
       fallback();
       schedule();
     },{once:true});
+    let raster=null,rasterURL="",rasterPending=false,rasterDirty=false;
+    if (legacy) {
+      // The original Android 9 WebView draws into the canvas but can fail to display it.
+      raster=document.createElement("img");
+      raster.className=canvas.className;
+      raster.alt="";
+      raster.style.pointerEvents="none";
+      canvas.before(raster);
+      canvas.style.opacity="0";
+    }
+    function publishRaster() {
+      if (rasterPending) { rasterDirty=true; return; }
+      rasterPending=true;
+      canvas.toBlob(blob => {
+        rasterPending=false;
+        if (blob) {
+          const url=URL.createObjectURL(blob);
+          raster.src=url;
+          if (rasterURL) URL.revokeObjectURL(rasterURL);
+          rasterURL=url;
+        }
+        if (rasterDirty) { rasterDirty=false; publishRaster(); }
+      });
+    }
 
     function worldAt(u,v){
       const radius=sphere.r*zoom;
@@ -568,7 +594,8 @@
     const crab=canvas.closest(".scene").querySelector("#crab-anchor");
     let oceanSpot=null,crabShift=[0,0];
     // Each dive ends the cycle: the crab rests for a random pause and surfaces elsewhere.
-    crab?.querySelector(".crab-body").addEventListener("animationiteration",event=>{
+    const crabBody = crab && crab.querySelector(".crab-body");
+    if (crabBody) crabBody.addEventListener("animationiteration",event=>{
       if(event.animationName!=="ocean-visit")return;
       crab.style.setProperty("--crab-cycle",(7+Math.random()*3).toFixed(1)+"s");
       crab.style.setProperty("--crab-pause",(Math.random()*9).toFixed(1)+"s");
@@ -814,8 +841,15 @@
         const [x,y,z]=spot(direction(prince.lat,prince.lon)), lift=prince.lift||0;
         if(z>.06){
           const r=11*px*Math.min(1.45,Math.sqrt(zoom))*(.76+.24*z)*(1-.42*lift);
-          pen.fillStyle="rgba(10,22,20,"+(.34*(1-.55*lift))+")";
-          pen.beginPath();pen.ellipse(x*size-px,y*size+.5*px,r,r*.36,0,0,2*Math.PI);pen.fill();
+          pen.save();
+          pen.translate(x*size,y*size);
+          pen.scale(r,r*.36);
+          const shadow=pen.createRadialGradient(0,0,0,0,0,1);
+          shadow.addColorStop(0,"rgba(12,25,22,"+(.48*(1-.74*lift))+")");
+          shadow.addColorStop(1,"rgba(12,25,22,0)");
+          pen.fillStyle=shadow;
+          pen.fillRect(-1,-1,2,2);
+          pen.restore();
           if(aloft && lift<=.02 && !still)for(let i=0;i<10;i++){
             const a=Math.PI*(1+i/9)+(Math.random()-.5)*.3;
             lint.push({x:x*size,y:y*size,vx:Math.cos(a)*(14+Math.random()*16)*px,vy:Math.sin(a)*(5+Math.random()*9)*px,
@@ -861,25 +895,36 @@
     function decorTick(ts){
       decorFrame=0;
       if(document.hidden || !canvas.isConnected || calm())return;
-      if(ts-decorLast>=33){decorLast=ts;drawDecor(ts);}
+      const mobile=document.documentElement.dataset.platform==="android";
+      if(mobile && actorMoving)actorMoving=placeActors(point,zoom);
+      if(ts-decorLast>=33){
+        decorLast=ts;
+        if(!mobile && actorMoving)actorMoving=placeActors(point,zoom);
+        drawDecor(ts);
+      }
       decorFrame=requestAnimationFrame(decorTick);
     }
     setInterval(()=>{if(!document.hidden && !cleaning && snow.regrow(5))schedule();},2000);
-    let cityButtons=[], frame=0;
+    let cityButtons=[], frame=0, actorMoving=false;
+    function point(lat,lon){
+      const [x,y,z]=project(camera,lat,lon);
+      return [sphere.x+(x-sphere.x)*zoom,sphere.y+(y-sphere.y)*zoom,z];
+    }
     function render() {
       frame=0;
       const date=now();snow.update(date);
       paint(camera,felt,sunlight(date),snow);
-      const point=(lat,lon)=>{
-        const [x,y,z]=project(camera,lat,lon);
-        return [sphere.x+(x-sphere.x)*zoom,sphere.y+(y-sphere.y)*zoom,z];
-      };
-      placeActors(point,zoom);
+      actorMoving=placeActors(point,zoom);
       positionCrab(point);
       drawDecor(performance.now());
       if(!decorFrame && !calm())decorFrame=requestAnimationFrame(decorTick);
       canvas.style.transformOrigin=markers.style.transformOrigin=(sphere.x*100)+"% "+(sphere.y*100)+"%";
       canvas.style.transform="scale("+zoom+")";
+      if (raster) {
+        raster.style.transformOrigin=canvas.style.transformOrigin;
+        raster.style.transform=canvas.style.transform;
+        publishRaster();
+      }
       if(felt)canvas.closest(".scene").classList.add("globe-ready");
       const size=markers.width;
       overlay.clearRect(0,0,size,size);
@@ -925,11 +970,20 @@
       clockTimer=setTimeout(syncClock,60000-Date.now()%60000);
     }
     document.addEventListener("visibilitychange",syncClock);
+    matchMedia("(prefers-reduced-motion:reduce)").addEventListener("change",schedule);
     window.addEventListener("pageshow",syncClock);
     syncClock();
-    feltTexture(texture => {felt=texture; schedule();});
+    function renderNow() {
+      // WebKit can suspend animation frames while a Finder-launched window is inactive.
+      cancelAnimationFrame(frame);
+      render();
+    }
+    feltTexture(texture => {felt=texture; renderNow();});
     return {
-      markers(buttons) {cityButtons=buttons; schedule();},
+      markers(buttons) {
+        cityButtons=buttons;
+        if(felt && document.hidden)renderNow(); else schedule();
+      },
       refresh:schedule, beginDrag, surfaceTap, stage,
       rotate(dx,dy) {beginDrag(sphere.x,sphere.y)(sphere.x+dx,sphere.y+dy);},
       getZoom(){return zoom;},

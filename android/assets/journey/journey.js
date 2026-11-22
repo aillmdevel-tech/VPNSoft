@@ -3,7 +3,8 @@
   const $ = id => document.getElementById(id);
   const preview = $("preview"), dialog = $("tools"), forms = ["link", "qr", "manual","activation","copy-json"];
   let info = {phase:"home", count:0, status:"Отключено", route:""};
-  const locations = Object.fromEntries(Object.entries(window.RouteGlobe.locations).map(([key,place]) => [key,place.name]));
+  const locations = Object.create(null);
+  for (const [key, place] of Object.entries(window.RouteGlobe.locations)) locations[key] = place.name;
   const kinds = {
     "xhttp-tls": "VLESS XHTTP · HTTP/3",
     "xhttp-reality": "VLESS XHTTP · REALITY",
@@ -14,7 +15,8 @@
   let phase = "", timer = 0, qrValue = "", qrEpoch = 0, importing = false, addPanel = "options";
   function send(action, value = "") {
     if (window.RouteHost) window.RouteHost.post(action, value);
-    else if (window.webkit?.messageHandlers?.route) window.webkit.messageHandlers.route.postMessage({action,value});
+    else if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.route)
+      window.webkit.messageHandlers.route.postMessage({action,value});
   }
   function show(next) {
     phase = next;
@@ -22,22 +24,33 @@
     document.documentElement.dataset.journey = next;
     $("prince").disabled = next !== "home";
     $("action").hidden = next === "connected" || next === "travel";
-    $("action").disabled = next === "return" || info.busy;
+    $("action").disabled = next === "return" || info.busy || ((info.catalog || []).length > 0 && !info.catalog.some(canConnect));
     $("cancel").hidden = next !== "connected" && next !== "travel";
     $("action").textContent = next === "return" ? "Возвращаемся…" : "Подключить";
     $("state").textContent = info.status;
     $("state").title = info.status;
     const selected = (info.catalog || []).find(profile => profile.id === info.selected);
     const live=(info.catalog || []).find(p=>p.id===info.active);
-    const pinned=info.server ? (groupedServers(orderedProfiles()).find(item=>item.endpoint===info.server)?.title || info.server) : "";
+    const pinnedServer = info.server && groupedServers(orderedProfiles()).find(item => item.endpoint === info.server);
+    const pinned = (pinnedServer && pinnedServer.title) || info.server || "";
     $("scene-note").textContent = info.server ? (live && live.endpoint===info.server ? profileDescription(live) : pinned+" · Автовыбор протокола") : selected ? profileDescription(selected)
       : info.selected ? "Выбранный профиль отсутствует"
       : info.route || (info.count ? "Профили · " + info.count : "Добавьте профиль кнопкой «+».");
+    if (info.catalog && info.catalog.length && info.catalog.every(p => isServerPaused(serverKey(p)))) $("scene-note").textContent = "Все серверы выключены";
     renderMap();
     renderPriority();
   }
   window.routeState = obj => {
     info = obj;
+    if (typeof info.provider === "string") {
+      $("provider-settings").hidden=false;
+      refreshProvider();
+      const needsProvider=!info.provider;
+      $("pin-field").hidden=$("access-digits").disabled=$("pin-submit").hidden=needsProvider;
+      $("pin-provider").hidden=!needsProvider;
+      $("provider-recipient").textContent=needsProvider?"Сначала укажите, кто выдал вам PIN-код.":"Код и платформа будут отправлены провайдеру: " + info.provider;
+      $("device-disclosure").hidden=needsProvider || !info.providerDeviceInfo;
+    }
     document.documentElement.dataset.platform=info.platform||"";
     if ($("preferences").open) refreshPreferences();
     document.documentElement.classList.toggle("still", !!info.still);
@@ -46,7 +59,10 @@
       show(info.phase);
     } else if ((phase === "connected" || phase === "travel") && !info.still && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
       show("return"); timer = setTimeout(() => show(info.phase), 850);
-    } else if (phase !== "return") show("home");
+    } else if (phase !== "return" || info.still || calmMotion.matches) {
+      clearTimeout(timer);
+      show("home");
+    }
   };
   function profileDescription(profile) {
     const place = locations[profile.location] || profile.endpoint;
@@ -69,15 +85,24 @@
     }
     return ordered.concat([...remaining.values()]);
   }
-  function canConnect(profile) {
+  function serverKey(profile) {
+    return profile.endpoint ? "host:" + profile.endpoint : "profile:" + profile.id;
+  }
+  function compatible(profile) {
     return !info.protectedMode || profile.protected;
+  }
+  function isServerPaused(key) {
+    return (info.disabledServers || []).includes(key);
+  }
+  function canConnect(profile) {
+    return compatible(profile) && !isServerPaused(serverKey(profile));
   }
 
   function groupedServers(ordered) {
     const groups = new Map();
-    const profiles = [...ordered.filter(canConnect), ...ordered.filter(profile => !canConnect(profile))];
+    const profiles = [...ordered.filter(compatible), ...ordered.filter(profile => !compatible(profile))];
     for (const profile of profiles) {
-      const key = profile.endpoint ? "host:" + profile.endpoint : "profile:" + profile.id;
+      const key = serverKey(profile);
       if (!groups.has(key)) {
         const place = locations[profile.location] ? profile.location : "";
         groups.set(key, {
@@ -95,12 +120,17 @@
     return count + " " + (labels[plurals.select(count)] || labels.many);
   }
 
+  function replaceChildren(root, ...children) {
+    root.textContent = "";
+    root.append(...children);
+  }
+
   function replaceRows(root, rows) {
     const focus = root.contains(document.activeElement) ? document.activeElement.dataset.focus : "";
-    root.replaceChildren(...rows);
+    replaceChildren(root, ...rows);
     if (focus) {
-      [...root.querySelectorAll("[data-focus]")].find(item => item.dataset.focus === focus)
-        ?.focus({preventScroll:true});
+      const replacement = [...root.querySelectorAll("[data-focus]")].find(item => item.dataset.focus === focus);
+      if (replacement) replacement.focus({preventScroll:true});
     }
   }
 
@@ -112,6 +142,7 @@
     row.dataset.id = server.key;
     const active = server.profiles.some(profile => profile.id === info.active);
     const selected = info.server ? server.endpoint===info.server : server.profiles.some(profile => profile.id === info.selected);
+    const paused = isServerPaused(server.key);
     const unavailable = !server.profiles.some(canConnect);
     if (unavailable) row.dataset.unavailable = "";
     row.classList.toggle("active", active);
@@ -141,7 +172,7 @@
     if (active || selected || unavailable) {
       const status = document.createElement("span");
       status.className = "server-status";
-      status.textContent = active ? "Активен" : unavailable ? "Недоступен" : "Выбран";
+      status.textContent = paused ? "Выключен" : active ? "Активен" : unavailable ? "Недоступен" : "Выбран";
       toggle.append(status);
     }
     toggle.onclick = () => {
@@ -149,6 +180,19 @@
       renderPriority();
     };
     header.append(toggle);
+    if (Array.isArray(info.disabledServers)) {
+      const power = document.createElement("button");
+      power.type = "button";
+      power.className = "server-power";
+      power.textContent = "⏻";
+      power.dataset.focus = "power:" + server.key;
+      power.title = (paused ? "Включить сервер" : "Выключить сервер") + " · " + server.title;
+      power.setAttribute("aria-label",power.title);
+      power.disabled = !!info.busy;
+      if (paused) row.dataset.paused = "";
+      power.onclick = () => send(paused ? "enable-server" : "disable-server", server.key);
+      header.append(power);
+    }
     if (movable && !unavailable) header.append(priorityGrip(server.key, server.title));
     const ids = server.profiles.map(profile => profile.id);
     const shell = document.createElement("div");
@@ -237,7 +281,7 @@
         const label = kinds[profile.kind] || profile.kind;
         const duplicate = server.profiles.some(other => other !== profile && other.kind === profile.kind);
         const name = profile.name === server.title || profile.name === server.endpoint ? "" : profile.name;
-        protocol.append(profileOption(label, name || (duplicate ? profile.id : ""), profile.id, !eligible));
+        protocol.append(profileOption(label, name || (duplicate ? profile.id : ""), profile.id, !eligible, paused ? "Сервер выключен" : ""));
         if (reorderable && eligible) protocol.append(priorityGrip(profile.id, label));
         panel.append(protocol);
       }
@@ -254,12 +298,12 @@
     $("prince").setAttribute("aria-label", top
       ? "Принц. Подключить " + profileDescription(top)
       : "Принц. Начать подключение");
-    const key = JSON.stringify([ordered, info.server, info.selected, info.active, info.busy, info.protectedMode, expandedServer]);
+    const key = JSON.stringify([ordered, info.server, info.selected, info.active, info.busy, info.protectedMode, info.disabledServers, expandedServer]);
     if (drag || key === priorityKey) return;
     priorityKey = key;
     const servers = groupedServers(ordered);
     const movable = servers.filter(server => server.profiles.some(canConnect)).length > 1;
-    replaceRows($("auto-route"), [profileOption("Автоматический выбор", "", "", !top)]);
+    replaceRows($("auto-route"), [profileOption("Автоматический выбор", "", "", !top, ordered.every(p => isServerPaused(serverKey(p))) ? "Все серверы выключены" : "")]);
     replaceRows(priorityRows, servers.map((server,index) => serverRow(server,index,{movable,top})));
   }
 
@@ -283,7 +327,7 @@
     const profiles = orderedProfiles();
     const servers = new Map(groupedServers(profiles).map(server => [server.key, server.profiles]));
     const ids = parent === priorityRows
-      ? keys.flatMap(key => (servers.get(key) || []).filter(canConnect).map(profile => profile.id))
+      ? [].concat(...keys.map(key => (servers.get(key) || []).filter(canConnect).map(profile => profile.id)))
       : keys;
     // Reordering only replaces slots that belong to the moved server or to eligible servers.
     const eligible = new Set(ids);
@@ -293,7 +337,8 @@
     if (order.some((id,i) => id !== original[i])) {
       info.priority = order;
       send("priority", JSON.stringify(order));
-      const pinnedTitle = parent === priorityRows && info.server ? groupedServers(profiles).find(item=>item.endpoint===info.server)?.title : "";
+      const pinned = parent === priorityRows && info.server && groupedServers(profiles).find(item => item.endpoint === info.server);
+      const pinnedTitle = pinned ? pinned.title : "";
       $("priority-feedback").textContent = "Новая позиция: " + (keys.indexOf(moved) + 1) + (pinnedTitle ? ". «Подключить» ведёт в «" + pinnedTitle + "», Принц — по списку" : "");
     }
     priorityKey = "";
@@ -316,16 +361,17 @@
   function moveDrag(y) {
     const {row, parent} = drag;
     const candidates = movableRows(parent);
+    const last = candidates[candidates.length - 1];
     const before = candidates.find(item => {
       if (item === row) return false;
       const {top, height} = (item.querySelector(":scope > .swipe-shell > .server-head") || item).getBoundingClientRect();
       return y < top + height / 2;
-    }) || candidates.at(-1)?.nextElementSibling || null;
+    }) || (last && last.nextElementSibling) || null;
     if (row.nextElementSibling !== before) parent.insertBefore(row, before);
   }
 
   function dragScroll() {
-    if (!drag?.moved) return;
+    if (!drag || !drag.moved) return;
     const y = drag.y;
     const delta = y < 65 ? Math.max(-18, (y - 65) / 4)
       : y > innerHeight - 65 ? Math.min(18, (y - innerHeight + 65) / 4) : 0;
@@ -387,18 +433,46 @@
     const target=window.RouteGlobe.locations[actorPlace],el=$("prince-anchor"),piece=$("prince");
     if(!target){el.hidden=true;actorAt=null;hop=null;if(globe)globe.stage({phase,place:"",prince:null});return}
     // The Prince hops along the surface when the focused city changes.
+    const still=calmMotion.matches || document.documentElement.classList.contains("still");
+    const mobile=info.platform==="android";
+    if(still) hop=null;
     if(actorAt && actorAt.place!==actorPlace){
-      const still=calmMotion.matches || document.documentElement.classList.contains("still");
       const span=Math.hypot(target.lat-actorAt.lat,(target.lon-actorAt.lon)*Math.cos(target.lat*Math.PI/180));
-      hop=still || span<.5 ? null : {lat:actorAt.lat,lon:actorAt.lon,start:performance.now(),ms:Math.min(1350,640+span*26),height:Math.min(1,.45+span/40)};
+      hop=still || span<.5 ? null : {side:Math.sign(project(target.lat,target.lon)[0]-project(actorAt.lat,actorAt.lon)[0])||1,lat:actorAt.lat,lon:actorAt.lon,start:performance.now(),ms:Math.min(1350,640+span*26),height:Math.min(1,.45+span/40)};
     }
-    let prince={lat:target.lat,lon:target.lon},lift=0,sx=1,sy=1,lean=0,energy=0,crouched=0,air=0;
+    let prince={lat:target.lat,lon:target.lon},lift=0,sx=1,sy=1,lean=0,energy=0,crouched=0,air=0,rise=0;
     if(hop){
       const t=(performance.now()-hop.start)/hop.ms, crouch=.17;
       if(t>=1){
         hop=null;
-        piece.classList.remove("landing");void piece.offsetWidth;piece.classList.add("landing");
-        clearTimeout(landTimer);landTimer=setTimeout(()=>piece.classList.remove("landing"),460);
+        if(!mobile){
+          piece.classList.remove("landing");void piece.offsetWidth;piece.classList.add("landing");
+          clearTimeout(landTimer);landTimer=setTimeout(()=>piece.classList.remove("landing"),460);
+        }
+      }else if(mobile){
+        // Feet remain fixed during anticipation and recovery. All three stages meet at height zero.
+        const takeoff=.20, contact=.76;
+        if(t<takeoff){
+          const u=t/takeoff;
+          const bend=u<.62 ? u/.62 : (1-u)/.38;
+          crouched=bend*bend*(3-2*bend);
+          lean=-hop.side*2.2*crouched;
+          prince={lat:hop.lat,lon:hop.lon};
+        }else if(t<contact){
+          const u=(t-takeoff)/(contact-takeoff), ease=u*u*(3-2*u);
+          prince={lat:hop.lat+(target.lat-hop.lat)*ease,lon:hop.lon+(target.lon-hop.lon)*ease};
+          air=4*u*(1-u);
+          rise=(1-2*u)*hop.height;
+          lift=air*hop.height*.82;
+          lean=hop.side*6.5*air*(1-.55*u);
+          energy=air;
+        }else{
+          const u=(t-contact)/(1-contact);
+          crouched=(256/27)*u*(1-u)**3;
+          lean=hop.side*2.8*crouched;
+        }
+        sy=1-.068*crouched+.027*air;
+        sx=1+.035*crouched-.012*air;
       }else{
         if(t<crouch){
           // Anticipation: he gathers himself before leaving the ground.
@@ -411,11 +485,10 @@
           lift=Math.sin(Math.PI*u)*hop.height;
           sy=u<.12 ? .93+.12*u/.12 : 1+.05*Math.cos(Math.PI*(u-.12)/.88);
           sx=2-sy;
-          const side=Math.sign(project(target.lat,target.lon)[0]-project(hop.lat,hop.lon)[0]) || 1;
+          const side=hop.side;
           lean=side*9*Math.sin(Math.PI*u)*(1-.3*u);
           energy=air=Math.sin(Math.PI*u);
         }
-        requestAnimationFrame(()=>globe && globe.refresh());
       }
     }
     actorAt={place:actorPlace,lat:prince.lat,lon:prince.lon};
@@ -424,25 +497,34 @@
     piece.style.setProperty("--sy",sy.toFixed(3));
     piece.style.setProperty("--lean",lean.toFixed(2));
     window.RouteMotion.energy(energy);
-    window.RouteMotion.pose({crouch:crouched,air,eager:phase==="travel"});
+    {
+      // Sunlight at his feet: which screen side it comes from and whether it is day.
+      const sun=window.RouteGlobe.sunlight(new Date()), r=Math.PI/180;
+      const n=[Math.cos(prince.lat*r)*Math.sin(prince.lon*r),Math.sin(prince.lat*r),Math.cos(prince.lat*r)*Math.cos(prince.lon*r)];
+      const east=[Math.cos(prince.lon*r),0,-Math.sin(prince.lon*r)];
+      const screenEast=Math.sign(project(prince.lat,prince.lon+1)[0]-project(prince.lat,prince.lon)[0])||1;
+      window.RouteMotion.light({side:Math.sign((sun[0]*east[0]+sun[2]*east[2])*screenEast)||1,day:sun[0]*n[0]+sun[1]*n[1]+sun[2]*n[2]});
+    }
     if(globe)globe.stage({phase,place:actorPlace,prince:{lat:prince.lat,lon:prince.lon,lift}});
     const [x,y,z]=project(prince.lat,prince.lon);
     el.hidden=z<.045 || x<-.04 || y<-.04 || x>1.04 || y>1.12;
+    window.RouteMotion.pose({crouch:crouched,air,rise,phase,heading:hop?hop.side:0});
     const north=project(prince.lat+.025,prince.lon);
     el.style.transform="rotate("+Math.atan2(north[0]-x,y-north[1])*180/Math.PI+"deg)";
     el.style.zIndex=String(2+Math.round(z*4));
     el.style.left=x*100+"%";el.style.top=y*100+"%";
     el.style.setProperty("--piece-scale",String(Math.min(1.45,Math.sqrt(zoom))*(.76+.24*Math.max(0,z))));
     el.style.opacity=String(Math.min(1,Math.max(0,(z-.045)/.12)));
+    return !!hop;
   }
   function renderMap() {
     $("planet-map").hidden = false;
-    window.RouteMotion.show("home", !!info.still);
+    window.RouteMotion.show(phase, !!info.still);
     $("planet-map").classList.add("map-open");
-    const places = new Set(groupedServers(orderedProfiles()).map(server => server.place).filter(Boolean));
-    const ordered=orderedProfiles();
+    const ordered=orderedProfiles().filter(p => !isServerPaused(serverKey(p)));
+    const places = new Set(groupedServers(ordered).map(server => server.place).filter(Boolean));
     const focus=ordered.find(p=>p.id===info.active) || ordered.find(p=>p.id===info.selected) || ordered.find(canConnect);
-    actorPlace=focus?.location || "";
+    actorPlace=(focus && focus.location) || "";
     const key = JSON.stringify([[...places],actorPlace,phase,info.busy,info.protectedMode,ordered.map(p=>[p.id,p.protected])]);
     if (key !== mapRenderKey) {
       mapRenderKey = key;
@@ -453,19 +535,20 @@
         pin.className = "planet-pin";
         pin.dataset.place = place;
         pin.textContent = locations[place];
-        pin.classList.toggle("chosen", focus?.location === place);
+        pin.classList.toggle("chosen", actorPlace === place);
         const available=()=>groupedServers(orderedProfiles()).find(s=>s.place===place && s.profiles.some(canConnect));
         pin.disabled=!!info.busy || !available();
         pin.setAttribute("aria-label","Подключиться · "+locations[place]);
         pin.onclick=()=>{
-          const profile=available()?.profiles.find(canConnect);
+          const server = available();
+          const profile = server && server.profiles.find(canConnect);
           if(profile && !info.busy)send("connect-server",profile.id);
         };
         pins.push(pin);
       }
-      $("pins").replaceChildren(...pins);
+      replaceChildren($("pins"), ...pins);
       {
-        globe ||= window.RouteGlobe.create($("globe-map"), $("globe-markers"),positionActors);
+        if (!globe) globe = window.RouteGlobe.create($("globe-map"), $("globe-markers"), positionActors);
         globe.markers(pins);
         $("pins").hidden=false;
       }
@@ -476,7 +559,7 @@
     renderMap();
   }
 
-  function profileOption(title, detail, id, blocked = false) {
+  function profileOption(title, detail, id, blocked = false, reason = "") {
     const option = document.createElement("button");
     option.type = "button";
     option.className = "profile-choice";
@@ -488,7 +571,7 @@
     copy.textContent = title;
     if (detail || blocked) {
       const subtitle = document.createElement("small");
-      subtitle.textContent = blocked ? "Недоступно при привязке приложений" : detail;
+      subtitle.textContent = blocked ? reason || "Недоступно при привязке приложений" : detail;
       copy.append(subtitle);
     }
     option.append(copy);
@@ -578,13 +661,13 @@
     const axes={ArrowLeft:[-.08,0],ArrowRight:[.08,0],ArrowUp:[0,-.08],ArrowDown:[0,.08]};
     if (!axes[event.key]) return;
     event.preventDefault();
-    globe?.rotate(...axes[event.key]);
+    if (globe) globe.rotate(...axes[event.key]);
   });
   function panel(tab) {
     stopCamera();
     addPanel = tab;dialog.classList.toggle("add-menu",tab==="options");
     if(tab==="link"){
-      const saved=$("saved-sources");saved.replaceChildren();const seen=new Set();
+      const saved=$("saved-sources");replaceChildren(saved);const seen=new Set();
       for(const p of info.catalog||[]){
         if(!p.subscriptionID||seen.has(p.subscriptionID))continue;seen.add(p.subscriptionID);
         const b=document.createElement("button");b.type="button";b.className="choice";b.textContent="Обновить · "+p.subscriptionName;
@@ -592,7 +675,7 @@
       }
     }
     if(tab==="copy-json"){
-      const select=$("copy-profile");select.replaceChildren();
+      const select=$("copy-profile");replaceChildren(select);
       for(const p of orderedProfiles().filter(p=>!p.hidden && !["naive","trusttunnel","mieru","amneziawg"].includes(p.kind))){
         select.add(new Option([p.name||p.id,profileDescription(p)].filter(Boolean).join(" · "),p.id));
       }
@@ -617,7 +700,7 @@
     send("profile-qr", JSON.stringify([String(++shareRevision),shareSelect.value]));
   }
   function openShare(server){
-    sharedIds=server.profiles.map(p=>p.id);shareSelect.replaceChildren();
+    sharedIds=server.profiles.map(p=>p.id);replaceChildren(shareSelect);
     for(const p of server.profiles.filter(p=>!p.hidden)){
       shareSelect.add(new Option((kinds[p.kind]||p.kind)+" · "+(p.name||p.id),p.id));
     }
@@ -637,7 +720,12 @@
   shareBox.onclose=()=>{shareRevision++;sharedIds=[];shareImage.removeAttribute("src");shareImage.hidden=true;$("share-image").disabled=true;};
   window.routeBack = () => {
     if(shareBox.open){shareBox.close();return true;}
-    if ($("preferences").open) { $("preferences").close();return true; }
+    if ($("preferences").open) {
+      if(pinSetup)preferences.close();
+      else if(!$("provider-editor").hidden)closeProvider(true);
+      else $("preferences").close();
+      return true;
+    }
     if ($("remove-dialog").open) { $("remove-dialog").close();return true; }
     if (dialog.open) {
       if (addPanel === "options") dialog.close();
@@ -694,7 +782,7 @@
       const field=$("tun-custom"),host=field.value.trim();
       if(!host){field.focus();return}
       let numeric=/^(?:\d{1,3}\.){3}\d{1,3}$/.test(host)&&host.split(".").every(n=>Number(n)<=255);
-      if(host.includes(":")){try{numeric=/^[0-9a-f:.]+$/i.test(host)&&new URL("http://["+host+"]/").hostname.startsWith("[")}catch{numeric=false}}
+      if(host.includes(":")){try{numeric=/^[0-9a-f:.]+$/i.test(host)&&new URL("http://["+host+"]/").hostname.startsWith("[")}catch(error){numeric=false}}
       field.setCustomValidity(numeric?"":"Введите IP-адрес DNS-сервера");
       if(!numeric){field.reportValidity();return}
       values.dns=host;
@@ -703,7 +791,7 @@
     const valid=routes.length<=32 && routes.every(cidr=>{
       const [host,bits,...rest]=cidr.split("/");
       if(rest.length || !/^\d{1,3}$/.test(bits)||Number(bits)<1)return false;
-      if(host.includes(":")){try{return !host.includes("%") && new URL("http://["+host+"]/").hostname.startsWith("[") && Number(bits)<=128}catch{return false}}
+      if(host.includes(":")){try{return !host.includes("%") && new URL("http://["+host+"]/").hostname.startsWith("[") && Number(bits)<=128}catch(error){return false}}
       return /^(?:\d{1,3}\.){3}\d{1,3}$/.test(host)&&host.split(".").every(n=>Number(n)<=255)&&Number(bits)<=32;
     });
     $("tun-routes").setCustomValidity(valid?"":"Проверьте адрес сети и длину префикса");
@@ -723,9 +811,31 @@
     $("language-row").hidden=info.platform!=="macos";
     $("pref-language").value=info.language||"system";
     $("pref-motion").checked=!info.still;
+    $("boot-row").hidden=typeof info.startOnBoot!=="boolean";
+    $("pref-boot").checked=!!info.startOnBoot;
+    $("vendor-startup").hidden=!info.startOnBoot || !info.vendorStartup;
     $("pref-system").hidden=info.platform!=="android";
-    $("pref-system").closest("section").hidden=info.platform!=="android";
-    $("pref-protection").hidden=info.platform!=="android";
+    const mac=info.platform==="macos", android=info.platform==="android";
+    const apps=$("pref-protection");
+    apps.hidden=!mac && !android;
+    $("apps-summary").textContent=mac?"Локальный прокси SOCKS5":info.appCount?
+      "Выбрано приложений: "+info.appCount:"Все приложения";
+    $("whole-mac-options").hidden=typeof info.wholeMac!=="boolean";
+    $("whole-mac").checked=!!info.wholeMac;
+    $("whole-mac").disabled=info.phase!=="home" || !!info.busy;
+    if(mac){
+      apps.setAttribute("aria-expanded",String(!$("mac-apps").hidden));
+      apps.setAttribute("aria-controls","mac-apps");
+      $("apps-endpoint").textContent="127.0.0.1:"+(info.appProxyPort||17680);
+      $("apps-firewall").checked=!!info.appFirewallProxy;
+      $("apps-firewall").disabled=info.phase!=="home";
+      $("apps-launch").hidden=!info.appFirewallProxy;
+      $("apps-claude").disabled=!info.claudeAvailable;
+      $("apps-claude").title="185.216.44.33";
+    }else{
+      apps.removeAttribute("aria-expanded");apps.removeAttribute("aria-controls");
+      $("mac-apps").hidden=true;
+    }
     $("pref-update").disabled=!!info.checking;
     $("pref-update").querySelector("span").textContent=info.checking?"Проверяем…":"Проверить обновления";
     $("pref-version").textContent=info.version||"";
@@ -750,30 +860,108 @@
   };
   $("pref-close").onclick=()=>preferences.close();
   preferences.onclose=()=>{
+    closeProvider(false);
     details.open=false;
     $("pref-tunnel").open=false;
+    $("mac-apps").hidden=true;
+    $("apps-feedback").textContent="";
     window.RouteMotion.settings(false);
+    if(pinSetup){
+      pinSetup=false;
+      if(dialog.open)(info.provider?$("access-digits"):$("pin-provider")).focus();
+    }
     if(!dialog.open)$("fox").focus({preventScroll:true});
   };
   details.ontoggle=()=>{
     if(info.platform==="android")send("diagnostics",String(details.open && preferences.open));
     refreshPreferences();
   };
+  $("whole-mac").onchange=()=>send("whole-mac",String($("whole-mac").checked));
   $("pref-system").onclick=()=>send("system-vpn");
+  $("pref-boot").onchange=e=>send("start-on-boot",String(e.target.checked));
+  $("vendor-startup").onclick=()=>send("vendor-startup");
   $("pref-motion").onchange=e=>{
     info.still=!e.target.checked;
     document.documentElement.classList.toggle("still",info.still);
-    window.RouteMotion.show("home",info.still);
+    window.RouteMotion.show(phase,info.still);
+    if (globe) globe.refresh();
     send("motion",String(info.still));
   };
   $("pref-archive").onclick=()=>{preferences.close();send("zip")};
+  const providerField=$("provider-host"), providerEditor=$("provider-editor");
+  let providerSaving=false, pinSetup=false;
+  function refreshProvider(){
+    $("provider-summary").textContent=info.provider || "Указать адрес";
+    if(providerEditor.hidden)providerField.value=info.provider || "";
+    $("provider-clear").hidden=!providerField.value;
+    $("provider-clear").disabled=providerField.readOnly=providerSaving;
+    $("provider-save").disabled=providerSaving || !!info.busy || providerField.value.trim()===(info.provider || "");
+  }
+  function providerHint(){
+    providerField.removeAttribute("aria-invalid");
+    $("provider-message").textContent=info.provider && !providerField.value.trim()
+      ? "Сохраните пустое поле, чтобы убрать провайдера."
+      : "Укажите домен или HTTPS-адрес для получения профилей по коду.";
+  }
+  function closeProvider(focus){
+    providerEditor.hidden=true;
+    $("provider-toggle").setAttribute("aria-expanded","false");
+    if(focus)$("provider-toggle").focus({preventScroll:true});
+  }
+  $("provider-toggle").onclick=()=>{
+    if(!providerEditor.hidden){closeProvider(true);return;}
+    providerField.value=info.provider || "";
+    providerEditor.hidden=false;
+    $("provider-toggle").setAttribute("aria-expanded","true");
+    providerHint();refreshProvider();
+    providerEditor.scrollIntoView({block:"nearest"});
+  };
+  $("provider-cancel").onclick=()=>{if(pinSetup)preferences.close();else closeProvider(true);};
+  providerField.oninput=()=>{providerHint();refreshProvider();};
+  $("provider-clear").onclick=()=>{providerField.value="";providerField.oninput();providerField.focus();};
+  providerEditor.onsubmit=e=>{
+    e.preventDefault();
+    if($("provider-save").disabled)return;
+    providerSaving=true;refreshProvider();
+    send("provider",providerField.value.trim());
+  };
+  window.routeProviderResult=(ok,value,busy)=>{
+    providerSaving=false;
+    if(ok){
+      info.provider=value;
+      closeProvider(preferences.open && !providerEditor.hidden);
+      if(pinSetup && value && preferences.open)preferences.close();
+    }
+    else if(!providerEditor.hidden){
+      if(!busy)providerField.setAttribute("aria-invalid","true");
+      $("provider-message").textContent=busy?"Дождитесь окончания текущей операции.":"Введите домен или HTTPS-адрес без пути";
+    }
+    refreshProvider();
+  };
   $("pref-code").onclick=()=>{
     preferences.close();
-    panel("activation");dialog.showModal();$("access-digits").focus();
+    panel("activation");dialog.showModal();($("pin-provider").hidden?$("access-digits"):$("pin-provider")).focus();
     if(info.phase!=="home")$("feedback").textContent="Для замены профилей отключите VPN.";
   };
+  $("pin-provider").onclick=()=>{
+    pinSetup=true;
+    $("fox").click();
+    if(providerEditor.hidden)$("provider-toggle").click();
+    providerField.focus();
+  };
   $("pref-update").onclick=()=>send("update");
-  $("pref-protection").onclick=()=>send("protection");
+  $("pref-protection").onclick=()=>{
+    if(info.platform==="android"){send("protection");return;}
+    $("mac-apps").hidden=!$("mac-apps").hidden;
+    $("apps-feedback").textContent="";
+    refreshPreferences();
+  };
+  $("apps-telegram").onclick=()=>send("configure-telegram");
+  $("apps-copy").onclick=()=>send("copy-app-proxy");
+  $("apps-firewall").onchange=e=>send("app-firewall-proxy",String(e.target.checked));
+  $("apps-chrome").onclick=()=>send("launch-proxied","chrome");
+  $("apps-claude").onclick=()=>send("launch-proxied","claude");
+  window.routeAppFeedback=msg=>{$("apps-feedback").textContent=msg;};
   dialog.addEventListener("click",e=>{
     if(e.target!==dialog)return;const r=dialog.getBoundingClientRect();
     if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)dialog.close();
@@ -792,6 +980,7 @@
   };
   $("activation").onsubmit=e=>{
     e.preventDefault();
+    if(typeof info.provider==="string" && !info.provider){$("pin-provider").click();return;}
     if(importing || info.busy || info.phase!=="home"){$("feedback").textContent="Сначала завершите подключение или импорт.";return}
     importing=true;
     $("feedback").textContent="Получаем профили…";
@@ -829,7 +1018,7 @@
   }
   function manualFields(){
     const p=fields.protocol.value;
-    inputs.replaceChildren();fields.raw.value="";$("manual-advanced").open=p==="Custom";
+    replaceChildren(inputs);fields.raw.value="";$("manual-advanced").open=p==="Custom";
     inputs.hidden=p==="Custom";
     if(p==="Custom")return;
     control("host","Адрес сервера");control("port","Порт",null,p==="Socks"?"1080":"443");
@@ -858,7 +1047,7 @@
     }
   }
   function manualOutbound(){
-    const v=k=>fields[k]?.value.trim()||"",p=v("protocol"),host=v("host"),port=Number(v("port"));
+    const v=k=>fields[k] ? fields[k].value.trim() : "",p=v("protocol"),host=v("host"),port=Number(v("port"));
     const server={address:host,port};
     let settings,protocol=p.toLowerCase(),streamSettings;
     if(p==="Custom")return {outbounds:[]};
@@ -901,12 +1090,13 @@
       const config=$("manual-advanced").open?JSON.parse(fields.raw.value):manualOutbound();
       if(fields.label.value.trim())config.remarks=fields.label.value.trim();
       add(JSON.stringify(config));
-    }catch{ $("feedback").textContent="Проверьте синтаксис JSON."; }
+    }catch(error){ $("feedback").textContent="Проверьте синтаксис JSON."; }
   };
   let cameraStream=null,frameTimer;
   function stopCamera(){
     clearTimeout(frameTimer);
-    cameraStream?.getTracks().forEach(track=>track.stop());cameraStream=null;
+    if (cameraStream) cameraStream.getTracks().forEach(track=>track.stop());
+    cameraStream=null;
     const video=$("qr-camera");video.srcObject=null;video.hidden=true;
   }
   $("camera-start").onclick=async()=>{
@@ -927,7 +1117,7 @@
         }
         frameTimer=setTimeout(scan,200);
       };scan();
-    }catch{if(ticket===qrEpoch){stopCamera();$("feedback").textContent="Камера недоступна. Разрешите доступ или выберите изображение.";}}
+    }catch(error){if(ticket===qrEpoch){stopCamera();$("feedback").textContent="Камера недоступна. Разрешите доступ или выберите изображение.";}}
   };
   $("qr-file").onchange = async e => {
     stopCamera();
@@ -944,11 +1134,12 @@
       const canvas=document.createElement("canvas"); canvas.width=Math.max(1,Math.round(image.naturalWidth*scale)); canvas.height=Math.max(1,Math.round(image.naturalHeight*scale));
       const ctx=canvas.getContext("2d",{willReadFrequently:true}); ctx.fillStyle="white"; ctx.fillRect(0,0,canvas.width,canvas.height); ctx.drawImage(image,0,0,canvas.width,canvas.height);
       const pixels=ctx.getImageData(0,0,canvas.width,canvas.height);
-      qrValue=window.jsQR(pixels.data,pixels.width,pixels.height)?.data?.trim() || "";
+      const decoded = window.jsQR(pixels.data, pixels.width, pixels.height);
+      qrValue = decoded && decoded.data ? decoded.data.trim() : "";
       if (!qrValue) throw Error();
       $("qr").querySelector(".save").disabled=false;
       $("feedback").textContent="Ссылка распознана.";
-    } catch { if(ticket===qrEpoch)$("feedback").textContent="Профиль в QR-коде не распознан."; }
+    } catch (error) { if(ticket===qrEpoch)$("feedback").textContent="Профиль в QR-коде не распознан."; }
     finally { URL.revokeObjectURL(url); }
   };
   $("qr").onsubmit = e => { e.preventDefault(); add(qrValue); };

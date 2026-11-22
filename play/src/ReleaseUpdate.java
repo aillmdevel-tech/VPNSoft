@@ -5,6 +5,7 @@ import android.content.Intent;
 import android.net.Uri;
 
 final class ReleaseUpdate {
+    static final String DEFAULT_PROVIDER = "";
     static void start(Activity activity, Runnable done) {
         done.run();
         Uri listing = Uri.parse("https://play.google.com/store/apps/details?id=" + activity.getPackageName());

@@ -42,12 +42,16 @@ final class JourneyScreen extends FrameLayout {
     private boolean loaded;
     private String last = "";
     private boolean busy;
+    private final android.content.Intent vendorStartup=new android.content.Intent("miui.intent.action.OP_AUTO_START")
+        .setPackage("com.miui.securitycenter");
+    private final boolean hasVendorStartup;
     private long catalogModified = -1;
     private JSONArray catalog = new JSONArray();
 
     JourneyScreen(MainActivity app) {
         super(app);
         activity = app;
+        hasVendorStartup=vendorStartup.resolveActivity(app.getPackageManager())!=null;
         String installed="";
         try { installed=app.getPackageManager().getPackageInfo(app.getPackageName(),0).versionName; } catch (android.content.pm.PackageManager.NameNotFoundException ignored) {}
         version=installed;
@@ -168,8 +172,36 @@ final class JourneyScreen extends FrameLayout {
                             }catch(Exception e){activity.runOnUiThread(()->result(false,RouteLanguage.text("Не удалось скопировать JSON профиля.")));}
                         },"profile-copy").start();break;
                     case "zip": if(!busy) activity.importZip();break;
+                    case "provider":
+                        if (!busy) {
+                            try {
+                                String host = Provisioning.normalize(value);
+                                activity.getPreferences(0).edit().putString("profileProvider",host).apply();
+                                update();
+                                browser.evaluateJavascript("window.routeProviderResult(true,"+JSONObject.quote(host)+",false)",null);
+                            } catch (IllegalArgumentException invalid) {
+                                browser.evaluateJavascript("window.routeProviderResult(false,'',false)",null);
+                            }
+                        } else browser.evaluateJavascript("window.routeProviderResult(false,'',true)",null);
+                        break;
                     case "activate": activity.activate(value);break;
                     case "protection": activity.showProtection();break;
+                    case "start-on-boot":
+                        if ("true".equals(value) || "false".equals(value)) {
+                            activity.getSharedPreferences("vpn-state",0).edit()
+                                .putBoolean("startOnBoot",Boolean.parseBoolean(value)).apply();
+                            TunnelService.refreshRecoveryPreference();
+                            update();
+                        }
+                        break;
+                    case "vendor-startup":
+                        if(hasVendorStartup){
+                            try {activity.startActivity(vendorStartup);}
+                            catch(android.content.ActivityNotFoundException | SecurityException unavailable){
+                                android.widget.Toast.makeText(activity,RouteLanguage.text("Настройки автозапуска недоступны"),android.widget.Toast.LENGTH_SHORT).show();
+                            }
+                        }
+                        break;
                     case "system-vpn":
                         android.content.Intent settings = new android.content.Intent(android.provider.Settings.ACTION_VPN_SETTINGS);
                         try { activity.startActivity(settings); }
@@ -194,7 +226,7 @@ final class JourneyScreen extends FrameLayout {
             fallback.run();
             return;
         }
-        browser.evaluateJavascript("window.routeBack?.() || false", handled -> {
+        browser.evaluateJavascript("typeof window.routeBack === 'function' && window.routeBack()", handled -> {
             if (!"true".equals(handled) && !activity.isDestroyed()) fallback.run();
         });
     }
@@ -246,9 +278,10 @@ final class JourneyScreen extends FrameLayout {
                 state.put("status",MainActivity.selectedServer(activity).isEmpty() ? RouteLanguage.text("Профиль недоступен") : RouteLanguage.text("Ищем рабочий протокол"));
             }
             state.put("sharedAddress",TunnelService.sharedAddress());
+            state.put("appCount",AppProtection.packages(activity).size());
             state.put("canExclude",Build.VERSION.SDK_INT>=33);
             state.put("tunnelOptions",TunnelOptions.load(activity).json());
-            state.put("platform","android");state.put("version",version);state.put("checking",checking);
+            state.put("provider",Provisioning.provider(activity));state.put("providerDeviceInfo",!ReleaseUpdate.DEFAULT_PROVIDER.isEmpty() && ReleaseUpdate.DEFAULT_PROVIDER.equals(Provisioning.provider(activity)));state.put("platform","android");state.put("version",version);state.put("checking",checking);
             if(diagnostics)state.put("diagnostics",activity.routeSummary());
             state.put("catalog", catalog);
             state.put("server",MainActivity.selectedServer(activity));
@@ -257,6 +290,8 @@ final class JourneyScreen extends FrameLayout {
             state.put("active", active);
             
             state.put("busy",busy);state.put("still",activity.getPreferences(0).getBoolean("still",false));
+            state.put("startOnBoot",BootReceiver.enabled(activity));
+            state.put("vendorStartup",hasVendorStartup);
             String payload=state.toString();
             if(!last.equals(payload)){last=payload;browser.evaluateJavascript("window.routeState("+payload+")",null);}
         } catch(Exception ignored){}

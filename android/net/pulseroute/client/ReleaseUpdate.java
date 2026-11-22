@@ -17,6 +17,7 @@ import javax.net.ssl.HttpsURLConnection;
 import org.json.JSONObject;
 
 final class ReleaseUpdate {
+    static final String DEFAULT_PROVIDER = "route.centv.ru";
     private static final String ORIGIN = "https://route.centv.ru";
     static void start(Activity activity,Runnable done) {
         new Thread(()->check(activity,done),"release-update").start();

@@ -19,18 +19,18 @@ umask 077
 
 cd "$source_dir"
 GOCACHE="$work/cache" GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' \
-  -o "$work/apk/lib/arm64-v8a/librouter.so" main.go advanced.go proxy_listeners.go android_policy.go route_catalog.go engine_parent_android.go
+  -o "$work/apk/lib/arm64-v8a/librouter.so" main.go play_transport.go advanced.go proxy_listeners.go android_policy.go route_catalog.go engine_parent_android.go
 for engine in xray naive trusttunnel awg mieru; do
   /bin/cp "$engines/$engine" "$work/apk/lib/arm64-v8a/lib$engine.so"
 done
-/bin/cp "$hev" "$work/apk/lib/arm64-v8a/libhev-socks5-tunnel.so"
+zsh "$source_dir/android/hev/stage-library.zsh" "$hev" "$work/apk/lib/arm64-v8a/libhev-socks5-tunnel.so"
 GOCACHE="$work/cache" GOOS=android GOARCH=arm64 CGO_ENABLED=0 go -C profiletool build -trimpath -ldflags '-checklinkname=0 -s -w' \
   -o "$work/apk/lib/arm64-v8a/libprofiletool.so" .
 
 sources=("$source_dir"/android/**/*.java)
 "$java_home/bin/javac" --release 8 -classpath "$platform" -d "$work/classes" "${sources[@]}"
 classes=("$work"/classes/**/*.class)
-JAVA_HOME="$java_home" "$tools/d8" --min-api 26 --lib "$platform" --output "$work/dex" "${classes[@]}"
+JAVA_HOME="$java_home" "$tools/d8" --min-api 28 --lib "$platform" --output "$work/dex" "${classes[@]}"
 "$tools/aapt2" compile --dir "$source_dir/android/res" -o "$work/resources.zip"
 mkdir -p "$work/assets"
 cp -R "$source_dir/android/assets/." "$work/assets/"
@@ -40,7 +40,12 @@ python3 "$source_dir/locales/build.py" "$work/assets/journey"
 cp "$work/dex/classes.dex" "$work/apk/classes.dex"
 (
   cd "$work/apk"
-  /usr/bin/zip -q -r "$work/app-unsigned.apk" classes.dex lib
+  # Keep standard APK Deflate entries so Android extracts identical native binaries.
+  if (( $+commands[7zz] )); then
+    7zz a -tzip -mm=Deflate -mx=9 -bd -bso0 "$work/app-unsigned.apk" classes.dex lib
+  else
+    /usr/bin/zip -9 -q -r "$work/app-unsigned.apk" classes.dex lib
+  fi
 )
 "$tools/zipalign" -f -P 16 4 "$work/app-unsigned.apk" "$work/app-aligned.apk"
 if [[ ! -f "$work/local-signing.jks" ]]; then

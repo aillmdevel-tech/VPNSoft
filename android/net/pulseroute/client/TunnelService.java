@@ -31,6 +31,7 @@ import java.util.concurrent.TimeUnit;
 public final class TunnelService extends VpnService {
     static volatile String summary = "Отключено";
     static final String APPLY_PROTECTION = "net.pulseroute.client.APPLY_PROTECTION";
+    static final String RECOVER = "net.pulseroute.client.RECOVER";
     static final String RELOAD_ROUTE = "net.pulseroute.client.RELOAD_ROUTE";
     private static final String CHANNEL = "route_connection";
     private static TunnelService instance;
@@ -46,6 +47,35 @@ public final class TunnelService extends VpnService {
     private long lastStart;
     private long retryAt;
     private long retryDelay = 1500;
+    private long interfaceRetryDelay = 2000;
+    private boolean awaitingInterface;
+    private boolean watching;
+    private final android.os.Binder ownerToken=new android.os.Binder();
+    private final android.content.ServiceConnection recoveryConnection=new android.content.ServiceConnection(){
+        @Override public void onServiceConnected(android.content.ComponentName name, android.os.IBinder binder){}
+        @Override public void onServiceDisconnected(android.content.ComponentName name){}
+    };
+
+    private void watchConnection(boolean wanted){
+        ConnectionRecovery.monitor(this,wanted);
+        if(wanted==watching)return;
+        if(wanted)watching=bindService(RecoveryService.watch(this,ownerToken),recoveryConnection,BIND_AUTO_CREATE);
+        else {unbindService(recoveryConnection);watching=false;}
+    }
+
+    static void refreshRecoveryPreference(){
+        TunnelService s=instance;
+        if(s!=null)s.updateRecovery();
+    }
+
+    private void updateRecovery(){
+        boolean wanted=BootReceiver.enabled(this) && hasSession() && !guarding;
+        getSharedPreferences("vpn-state",MODE_PRIVATE).edit().putBoolean("resumeConnection",wanted).apply();
+        watchConnection(wanted);
+    }
+    private final Runnable retryInterface = () -> {
+        if (awaitingInterface) startTunnel(Intent.ACTION_BOOT_COMPLETED, false);
+    };
     private final Runnable monitorConnection = new Runnable() {
         @Override public void run() {
             if (!hasSession() || guarding) return;
@@ -98,10 +128,24 @@ public final class TunnelService extends VpnService {
     public int onStartCommand(Intent intent, int flags, int startId) {
         instance = this;
         String action=intent==null?null:intent.getAction();
-        boolean apply=APPLY_PROTECTION.equals(action);
         boolean resumeGuard=intent==null && getSharedPreferences("vpn-state",MODE_PRIVATE).getBoolean("guard",false);
+        return startTunnel(action, resumeGuard);
+    }
+
+    private int startTunnel(String action, boolean resumeGuard) {
+        boolean apply=APPLY_PROTECTION.equals(action);
         boolean guard=apply ? !hasSession() || guarding : resumeGuard;
         if(!hasSession())startForeground(1,notification());
+        serviceHandler.removeCallbacks(retryInterface);
+        awaitingInterface=false;
+        if(Intent.ACTION_BOOT_COMPLETED.equals(action) || RECOVER.equals(action)){
+            if(hasSession() && !guarding)return START_STICKY;
+            boolean cancelled=RECOVER.equals(action) && !getSharedPreferences("vpn-state",MODE_PRIVATE).getBoolean("resumeConnection",false);
+            if(cancelled || !BootReceiver.ready(this)){
+                if(hasSession())return START_STICKY;
+                releaseConnection();stopSelf();return START_NOT_STICKY;
+            }
+        }
         if(guard && !AppProtection.configured(this)){
             releaseConnection();stopSelf();return START_NOT_STICKY;
         }
@@ -109,7 +153,7 @@ public final class TunnelService extends VpnService {
             try {
                 options=TunnelOptions.load(this);
                 java.util.Set<String> selected=AppProtection.packages(this);
-                if(options.proxyOnly && selected.isEmpty() && !guard && !isAlwaysOn()){
+                if(options.proxyOnly && selected.isEmpty() && !guard && !systemAlwaysOn()){
                     stopForwarder();
                     if(tunnel!=null){tunnel.close();tunnel=null;}
                     proxyOnly=true;
@@ -118,13 +162,17 @@ public final class TunnelService extends VpnService {
                     Builder builder=new Builder().setSession(RouteLanguage.text("Маршрут")).setMtu(options.mtu)
                         .addAddress("198.18.0.1",30).addAddress("fd42:1::1",64)
                         .addRoute("0.0.0.0",0).addRoute("::",0).addDnsServer("198.18.0.2");
+                    // Android routes loopback locally and rejects it in VpnService.Builder.
                     if(selected.isEmpty()) {
                         builder.addDisallowedApplication(getPackageName());
                         if(options.excludeLan && android.os.Build.VERSION.SDK_INT>=33)
                             for(String prefix:new String[]{"10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","fc00::/7"})
                                 builder.excludeRoute(TunnelOptions.prefix(prefix));
                         if(android.os.Build.VERSION.SDK_INT>=33 && !options.routes.isEmpty()){
-                            for(String prefix:options.routes.split("[,\\s]+"))builder.excludeRoute(TunnelOptions.prefix(prefix));
+                            for(String prefix:options.routes.split("[,\\s]+")){
+                                android.net.IpPrefix route=TunnelOptions.prefix(prefix);
+                                if(route!=null && !route.getAddress().isLoopbackAddress())builder.excludeRoute(route);
+                            }
                         }
                     }
                     else {
@@ -146,12 +194,22 @@ public final class TunnelService extends VpnService {
                 lastPath=null;resetBackoff();
             }catch(Exception error){
                 stopForwarder();serviceHandler.removeCallbacks(monitorConnection);
+                if(!guard && tunnel==null && BootReceiver.ready(this)){
+                    awaitingInterface=true;
+                    guarding=false;
+                    summary="Восстанавливаем VPN";
+                    serviceHandler.postDelayed(retryInterface,interfaceRetryDelay);
+                    interfaceRetryDelay=Math.min(30000,interfaceRetryDelay*2);
+                    return START_STICKY;
+                }
                 guarding=true;summary="Не удалось применить правила VPN";
                 if(tunnel==null)stopSelf();
                 return START_NOT_STICKY;
             }
         }
+        interfaceRetryDelay=2000;
         setGuard(guard);
+        updateRecovery();
         serviceHandler.removeCallbacks(monitorConnection);
         if(!guarding){
             reconcileConnection(apply || RELOAD_ROUTE.equals(action));
@@ -238,14 +296,18 @@ public final class TunnelService extends VpnService {
             command.add(selected);
         }
         if(scoped) command.add("-vpn-only");
-        router = new ProcessBuilder(command)
+        ProcessBuilder builder = new ProcessBuilder(command)
             .directory(dir)
             .redirectErrorStream(true)
-            .redirectOutput(new File(getFilesDir(), "router.log"))
-            .start();
+            .redirectOutput(new File(getFilesDir(), "router.log"));
+        builder.environment().put("ROUTE_SERVICE_PID", Integer.toString(android.os.Process.myPid()));
+        String session = java.util.UUID.randomUUID().toString();
+        if (!proxyOnly) builder.environment().put("ROUTE_ANDROID_TUN_SESSION", session);
+        router = builder.start();
         if(proxyOnly)return;
         String config = "tunnel:\n  mtu: " + options.mtu + "\n  ipv4: 198.18.0.1\n  ipv6: 'fd42:1::1'\n"
             + "socks5:\n  address: 127.0.0.1\n  port: "+options.socks+"\n  udp: 'udp'\n"
+            + "  username: 'route'\n  password: '"+session+"'\n"
             + "mapdns:\n  address: 198.18.0.2\n  port: 53\n  network: 198.19.0.0\n"
             + "  netmask: 255.255.0.0\n  cache-size: " + options.cache + "\n";
         if (options.tcp != 0 || options.udp != 0) {
@@ -268,7 +330,7 @@ public final class TunnelService extends VpnService {
     }
     static boolean hasInterface() {return instance!=null && instance.tunnel!=null;}
     private boolean hasSession(){return proxyOnly || tunnel!=null;}
-    static boolean running(){return instance!=null && instance.hasSession() && !instance.guarding;}
+    static boolean running(){return instance!=null && (instance.awaitingInterface || instance.hasSession() && !instance.guarding);}
     static boolean inProxyMode(){return running() && instance.proxyOnly;}
 
     static boolean systemAlwaysOn() {
@@ -285,8 +347,15 @@ public final class TunnelService extends VpnService {
         if (current == null) return false;
         // Android binds to the service for as long as its VPN interface exists.
         // Release the interface explicitly before waiting for service destruction.
-        if(AppProtection.configured(current)){current.setGuard(true);return true;}
-        if(current.isAlwaysOn())return false;
+        if(AppProtection.configured(current)){
+            current.awaitingInterface=false;
+            current.serviceHandler.removeCallbacks(current.retryInterface);
+            if(!current.hasSession())current.startTunnel(APPLY_PROTECTION,true);
+            else {current.setGuard(true);current.updateRecovery();}
+            return true;
+        }
+        if(systemAlwaysOn())return false;
+        current.getSharedPreferences("vpn-state",MODE_PRIVATE).edit().putBoolean("resumeConnection",false).apply();
         current.releaseConnection();
         current.stopSelf();
         return true;
@@ -350,6 +419,7 @@ public final class TunnelService extends VpnService {
     @Override
     public void onRevoke() {
         serviceHandler.post(() -> {
+            getSharedPreferences("vpn-state",MODE_PRIVATE).edit().putBoolean("resumeConnection",false).apply();
             releaseConnection();
             stopSelf();
         });
@@ -364,6 +434,9 @@ public final class TunnelService extends VpnService {
     }
 
     private void releaseConnection() {
+        watchConnection(false);
+        serviceHandler.removeCallbacks(retryInterface);
+        awaitingInterface=false;
         serviceHandler.removeCallbacks(monitorConnection);
         lastPath = null;
         resetBackoff();

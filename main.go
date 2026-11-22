@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	_ "embed"
 	"encoding/binary"
 	"encoding/json"
@@ -48,21 +49,29 @@ type health struct {
 	Secs           float64
 }
 type router struct {
-	advanced advancedOptions
-	vpnOnly  bool
-	profiles []profile
-	ranges   []netip.Prefix
-	resolver *net.Resolver
-	ifindex  int
-	mu       sync.RWMutex
-	health   map[string]health
-	selected [3]string
-	ready    bool
-	policy   *androidPolicy
-	servers  map[string]string
-	manual   string
-	server   string
+	androidTunToken string
+	advanced        advancedOptions
+	vpnOnly         bool
+	appEngines      map[string]string
+	appSecret       string
+	yandexExit      *profile
+	yandexRule      bool
+	profiles        []profile
+	ranges          []netip.Prefix
+	resolver        *net.Resolver
+	ifindex         int
+	mu              sync.RWMutex
+	health          map[string]health
+	selected        [3]string
+	ready           bool
+	policy          *androidPolicy
+	servers         map[string]string
+	manual          string
+	server          string
 }
+
+const claudeServer = "185.216.44.33"
+const claudePort = 17690
 
 var profileID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,39}$`)
 var suffixes = []string{"ru", "su", "xn--p1ai", "рф", "local", "localhost", "lan", "home.arpa"}
@@ -75,10 +84,14 @@ func main() {
 	status := flag.String("status", "", "optional status file")
 	underlay := flag.String("underlay", "", "optional Mac interface for direct traffic and AmneziaWG")
 	vpnOnly := flag.Bool("vpn-only", false, "send every captured destination through the active VPN")
+	macTun := flag.Bool("mac-tun", false, "enable private packet bridge listener")
+	macApps := flag.Bool("mac-apps", false, "serve the local VPN-only HTTP proxy for macOS applications")
+	chromeYandex := flag.Bool("chrome-yandex", false, "route Chrome Yandex requests through the configured Chisinau profile while using Vilnius")
 	policy := flag.String("android-policy", "", "private Android flow policy file")
 	listServers := flag.Bool("list-servers", false, "list compatible servers in the profile manifest")
 	manual := flag.String("profile", "", "optional fixed upstream profile ID")
 	server := flag.String("server", "", "restrict automatic routes to an endpoint")
+	disabled := flag.String("disabled-servers", "", "server groups excluded from engines, probes and routing")
 	order := flag.String("order", "", "preferred profile order within the endpoint")
 	catalog := flag.Bool("list-profiles", false, "show safe metadata for installed profiles")
 	originInterface := flag.String("origin-interface", "", "look up the physical network origin on macOS")
@@ -112,7 +125,7 @@ func main() {
 	if options.Socks != 0 {
 		*listen = net.JoinHostPort("127.0.0.1", strconv.Itoa(options.Socks))
 	}
-	if err := run(*config, *engines, *listen, *dns, *status, *underlay, *policy, *manual, *server, *order, *vpnOnly, options); err != nil {
+	if err := run(*config, *engines, *listen, *dns, *status, *underlay, *policy, *manual, *server, *order, *disabled, *vpnOnly, *macApps, *macTun, *chromeYandex, options); err != nil {
 		fmt.Fprintln(os.Stderr, "Client:", err)
 		os.Exit(1)
 	}
@@ -159,7 +172,7 @@ func printOrigin(name string) error {
 	return json.NewEncoder(os.Stdout).Encode(map[string]any{"country": data.Country, "lat": lat, "lon": lon})
 }
 
-func run(config, engines, listen, dns, status, underlay, policyFile, manual, server, order string, vpnOnly bool, options advancedOptions) error {
+func run(config, engines, listen, dns, status, underlay, policyFile, manual, server, order, disabled string, vpnOnly, macApps, macTun, chromeYandex bool, options advancedOptions) error {
 	if !strings.HasPrefix(listen, "127.0.0.1:") {
 		return errors.New("listener must use IPv4 loopback")
 	}
@@ -188,6 +201,49 @@ func run(config, engines, listen, dns, status, underlay, policyFile, manual, ser
 	var policy *androidPolicy
 	var servers map[string]string
 	profileDir := filepath.Dir(config)
+	useYandexExit := chromeYandex && macApps && macTun && server == claudeServer && runtime.GOOS == "darwin"
+	var yandexCandidate *profile
+	if useYandexExit {
+		for _, p := range spec.Profiles {
+			if !p.Hidden && p.Kind == "mieru" && profileHost(profileDir, p) == "176.123.5.151" {
+				candidate := p
+				yandexCandidate = &candidate
+				break
+			}
+		}
+	}
+	if disabled != "" {
+		keys := strings.Split(disabled, ",")
+		for _, key := range keys {
+			if server != "" && key == "host:"+server {
+				return errors.New("selected server disabled")
+			}
+		}
+		spec.Profiles = enabledProfiles(profileDir, spec.Profiles, keys)
+		if len(spec.Profiles) == 0 {
+			return errors.New("all servers disabled")
+		}
+		if manual != "" {
+			found := false
+			for _, p := range spec.Profiles {
+				if p.ID == manual {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return errors.New("selected profile unavailable")
+			}
+		}
+	}
+	if distributionChannel == "play" && policyFile == "" {
+		stage, allowed, err := stagePlayProfiles(profileDir, spec.Profiles)
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(stage)
+		profileDir, spec.Profiles = stage, allowed
+	}
 	if policyFile != "" {
 		var err error
 		policy, err = readAndroidPolicy(policyFile)
@@ -229,6 +285,9 @@ func run(config, engines, listen, dns, status, underlay, policyFile, manual, ser
 	}
 	_, portText, _ := net.SplitHostPort(listen)
 	listenPort, _ := strconv.Atoi(portText)
+	if runtime.GOOS == "darwin" && (ports[claudePort] || listenPort == claudePort || options.HTTP == claudePort) {
+		return errors.New("port 17690 is reserved for the pinned application proxy")
+	}
 	if ports[listenPort] || options.HTTP != 0 && (options.HTTP == listenPort || ports[options.HTTP]) {
 		return errors.New("SOCKS port conflicts with a profile")
 	}
@@ -250,6 +309,79 @@ func run(config, engines, listen, dns, status, underlay, policyFile, manual, ser
 		}}
 	}
 	r := &router{advanced: options, vpnOnly: vpnOnly, profiles: spec.Profiles, resolver: resolver, health: map[string]health{}, policy: policy, servers: servers, manual: manual, server: server}
+	var appDir string
+	if runtime.GOOS == "android" && policy == nil {
+		r.androidTunToken = os.Getenv("ROUTE_ANDROID_TUN_SESSION")
+		os.Unsetenv("ROUTE_ANDROID_TUN_SESSION")
+		if r.androidTunToken != "" {
+			if len(r.androidTunToken) != 36 {
+				return errors.New("invalid Android tunnel session")
+			}
+			// Stage only engines whose SOCKS listener and encrypted outbound
+			// we can rebuild. Imported direct routes cannot handle TUN UDP.
+			var candidates []profile
+			for _, p := range spec.Profiles {
+				if p.Kind == "xhttp-tls" || p.Kind == "xhttp-reality" || p.Kind == "mieru" {
+					candidates = append(candidates, p)
+				}
+			}
+			var key [32]byte
+			if _, err := rand.Read(key[:]); err != nil {
+				return err
+			}
+			r.appSecret = fmt.Sprintf("%x", key)
+			_, r.appEngines, appDir, err = stageProtectedRoutes(profileDir, candidates, r.appSecret, true)
+			if err != nil && !errors.Is(err, errNoProtectedRoutes) {
+				return err
+			}
+			if appDir != "" {
+				defer os.RemoveAll(appDir)
+			}
+		}
+	}
+	if macApps {
+		if runtime.GOOS != "darwin" || policy != nil || ports[17689] {
+			return errors.New("protected Mac proxy unavailable")
+		}
+		secret := make([]byte, 32)
+		if _, err := rand.Read(secret); err != nil {
+			return err
+		}
+		r.appSecret = fmt.Sprintf("%x", secret)
+		staged := spec.Profiles
+		if yandexCandidate != nil {
+			staged = append(append([]profile(nil), staged...), *yandexCandidate)
+		}
+		_, r.appEngines, appDir, err = stageProtectedRoutes(profileDir, staged, r.appSecret, true)
+		r.yandexRule = useYandexExit
+		if yandexCandidate != nil && r.appEngines[yandexCandidate.ID] == "176.123.5.151" {
+			r.yandexExit = yandexCandidate
+		}
+		if err != nil && !errors.Is(err, errNoProtectedRoutes) {
+			return err
+		}
+		if appDir != "" {
+			defer os.RemoveAll(appDir)
+		}
+		appListener, err := net.Listen("tcp4", "127.0.0.1:17689")
+		if err != nil {
+			return err
+		}
+		defer appListener.Close()
+		go r.httpProxyFor("mac-app").Serve(appListener)
+		if macTun && server == claudeServer {
+			pinned, err := net.Listen("tcp4", "127.0.0.1:17690")
+			if err != nil {
+				return err
+			}
+			defer pinned.Close()
+			go r.httpProxyFor("mac-claude").Serve(pinned)
+		}
+	}
+	if macApps || macTun {
+		// Closing the GUI also stops its subordinate engines.
+		go func() { _, _ = io.Copy(io.Discard, os.Stdin); stop() }()
+	}
 	if underlay != "" {
 		if runtime.GOOS != "darwin" {
 			return errors.New("underlay option is macOS-only")
@@ -273,15 +405,52 @@ func run(config, engines, listen, dns, status, underlay, policyFile, manual, ser
 		return err
 	}
 	defer closeExtras()
+	if macTun {
+		if runtime.GOOS != "darwin" || policy != nil || status == "" {
+			return errors.New("invalid Mac tunnel session")
+		}
+		token := os.Getenv("ROUTE_TUN_SESSION")
+		os.Unsetenv("ROUTE_TUN_SESSION")
+		if len(token) != 36 {
+			return errors.New("missing tunnel session")
+		}
+		bridge, e := net.Listen("tcp4", "127.0.0.1:0")
+		if e != nil {
+			return e
+		}
+		defer bridge.Close()
+		handoff := status + ".tun"
+		if e = os.WriteFile(handoff, []byte(strconv.Itoa(bridge.Addr().(*net.TCPAddr).Port)), 0600); e != nil {
+			return e
+		}
+		defer os.Remove(handoff)
+		go func() {
+			for {
+				c, e := bridge.Accept()
+				if e != nil {
+					return
+				}
+				go r.acceptSession(c, false, token)
+			}
+		}()
+	}
 	var children sync.WaitGroup
-	for _, p := range spec.Profiles {
+	workers := spec.Profiles
+	if r.yandexExit != nil {
+		workers = append(append([]profile(nil), workers...), *r.yandexExit)
+	}
+	for _, p := range workers {
 		if p.Kind == "external" {
 			continue
 		}
 		children.Add(1)
 		go func(p profile) {
 			defer children.Done()
-			p.supervise(ctx, profileDir, engines, underlay, options)
+			dir := profileDir
+			if _, ok := r.appEngines[p.ID]; ok {
+				dir = appDir
+			}
+			p.supervise(ctx, dir, engines, underlay, options)
 		}(p)
 	}
 	defer func() { stop(); children.Wait() }()
@@ -472,13 +641,29 @@ func (r *router) dial(ctx context.Context, addr string) (net.Conn, error) {
 	return r.dialPolicy(ctx, addr, "")
 }
 
+func chromeYandexHost(host string) bool {
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	for _, domain := range []string{"yandex.ru", "yandex.md", "ya.ru"} {
+		if host == domain || strings.HasSuffix(host, "."+domain) {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *router) accepts(p profile) bool {
 	return (r.manual == "" || r.manual == p.ID) && (r.server == "" || r.servers[p.ID] == r.server)
 }
 func (r *router) dialPolicy(ctx context.Context, addr, binding string) (net.Conn, error) {
-	host, _, err := net.SplitHostPort(addr)
+	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
+	}
+	if r.yandexRule && binding == "mac-app" && chromeYandexHost(host) {
+		if r.yandexExit == nil {
+			return nil, errors.New("Yandex VPN profile unavailable")
+		}
+		return r.yandexExit.dialAuthenticated(ctx, addr, r.appSecret)
 	}
 	class := serviceClass(host)
 	if binding == "" && !r.vpnOnly {
@@ -497,6 +682,13 @@ func (r *router) dialPolicy(ctx context.Context, addr, binding string) (net.Conn
 	chosen := r.selected[idx]
 	ready := r.ready
 	allowed := func(p profile) bool {
+		if binding == "mac-claude" {
+			return ready && r.server == claudeServer && r.appEngines[p.ID] == claudeServer && r.accepts(p)
+		}
+		if binding == "mac-app" {
+			_, ok := r.appEngines[p.ID]
+			return ok && r.accepts(p)
+		}
 		if binding != "" && binding != "any" {
 			return r.servers[p.ID] == binding
 		}
@@ -521,6 +713,11 @@ func (r *router) dialPolicy(ctx context.Context, addr, binding string) (net.Conn
 				candidates = append(candidates, p)
 			}
 		}
+	}
+	// Managed Naive servers permit web ports. Their local SOCKS handshake can
+	// succeed before the remote HTTP CONNECT rejects a different port.
+	if port != "80" && port != "443" && r.manual == "" {
+		sort.SliceStable(candidates, func(i, j int) bool { return candidates[i].Kind != "naive" && candidates[j].Kind == "naive" })
 	}
 	r.mu.RUnlock()
 	for _, p := range candidates {
@@ -758,6 +955,9 @@ func (p profile) handshake(conn net.Conn, addr, password string) (net.Conn, erro
 }
 func (r *router) accept(client net.Conn) { r.acceptFrom(client, false) }
 func (r *router) acceptFrom(client net.Conn, lan bool) {
+	r.acceptSession(client, lan, "")
+}
+func (r *router) acceptSession(client net.Conn, lan bool, token string) {
 	defer client.Close()
 	_ = client.SetDeadline(time.Now().Add(18 * time.Second))
 	var h [4]byte
@@ -768,7 +968,16 @@ func (r *router) acceptFrom(client net.Conn, lan bool) {
 	if _, err := io.ReadFull(client, methods); err != nil {
 		return
 	}
-	binding, authorized := r.authorizeFlow(client, methods)
+	var binding string
+	var authorized bool
+	if !lan && r.androidTunToken != "" && bytes.Contains(methods, []byte{2}) {
+		token = r.androidTunToken
+	}
+	if token != "" {
+		authorized = authenticateTunnel(client, methods, token)
+	} else {
+		binding, authorized = r.authorizeFlow(client, methods)
+	}
 	if lan && authorized {
 		binding = "any"
 	}
@@ -783,6 +992,10 @@ func (r *router) acceptFrom(client net.Conn, lan bool) {
 		return
 	}
 	reply := []byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0}
+	if h[1] == 3 && token != "" {
+		r.udpTunnel(client)
+		return
+	}
 	if h[1] != 1 {
 		reply[1] = 7
 		client.Write(reply)

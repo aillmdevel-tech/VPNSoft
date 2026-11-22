@@ -175,9 +175,15 @@ func parse(line string) (item, error) {
 	return item{"own-" + hex.EncodeToString(digest[:10]), "xhttp-" + sec, name, object{"log": object{"loglevel": "warning"}, "outbounds": []object{out}}}, nil
 }
 func parseInput(s string) ([]item, error) { return parseWithOptions(s, subscription{}) }
+
+var distributionChannel string
+
 func parseWithOptions(s string, opts subscription) ([]item, error) {
 	s = strings.TrimPrefix(s, "happ://add/")
 	if strings.HasPrefix(strings.ToLower(s), "https://") || strings.HasPrefix(strings.ToLower(s), "http://") {
+		if distributionChannel == "play" && (opts.AllowInsecure || !strings.HasPrefix(strings.ToLower(s), "https://")) {
+			return nil, errors.New("Google Play: HTTPS с проверкой сертификата обязателен")
+		}
 		client := http.Client{Timeout: 12 * time.Second, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
 		if strings.HasPrefix(strings.ToLower(s), "http://") && !opts.AllowInsecure {
 			return nil, errors.New("Для HTTP включите «Разрешать небезопасные» в форме подписки")

@@ -225,6 +225,7 @@ enum LocalProfiles {
 @MainActor final class Model: ObservableObject {
     @Published private(set) var tunnelOptions = UserDefaults.standard.dictionary(forKey:"routeAdvanced") ?? [:]
     private(set) var activeSocks = 17680
+    var appProxyPort: Int { running ? activeSocks : (tunnelOptions["socks"] as? Int ?? 17680) }
     func saveTunnel(_ raw:String) {
         guard let values=(try? JSONSerialization.jsonObject(with:Data(raw.utf8))) as? [String:Any] else { return }
         let allowed:[String:Set<String>]=["engineDNS":["profile","cloudflare","google","quad9"],"sniff":["profile","on","off"],"mux":["profile","off","4","8","16"],"ip":["profile","UseIPv4","UseIPv6"],"fragment":["profile","tlshello"],"method":["GET","HEAD"]]
@@ -239,6 +240,16 @@ enum LocalProfiles {
     @Published var busy = false
     @Published var count = (try? LocalProfiles.profileCount(LocalProfiles.directory)) ?? 0
     @Published var message = "Отключено"
+    @Published var wholeMac = UserDefaults.standard.bool(forKey:"wholeMacTunnel")
+    @Published private(set) var tunnelReady = false
+    private let bridge = MacTunnel()
+    private var bridgeAttempted = false
+    private var bridgeToken = ""
+    func setWholeMac(_ enabled:Bool) {
+        guard !running && !busy else { return }
+        wholeMac=enabled
+        UserDefaults.standard.set(enabled,forKey:"wholeMacTunnel")
+    }
     @Published var running = false
     private var process: Process?
     private var switching = false
@@ -246,6 +257,27 @@ enum LocalProfiles {
     @Published private(set) var selected = UserDefaults.standard.string(forKey:"selectedProfile") ?? ""
     @Published private(set) var server = UserDefaults.standard.string(forKey:"selectedServer") ?? ""
     @Published private(set) var priority = UserDefaults.standard.stringArray(forKey:"profilePriority") ?? []
+    @Published private(set) var disabledServers = Set(UserDefaults.standard.stringArray(forKey:"disabledServers") ?? [])
+    private func serverKey(_ profile: [String:Any]) -> String {
+        if let host = profile["endpoint"] as? String, !host.isEmpty { return "host:" + host }
+        return "profile:" + (profile["id"] as? String ?? "")
+    }
+    private func isEnabled(_ profile: [String:Any]) -> Bool {
+        !disabledServers.contains(serverKey(profile))
+    }
+    func setServer(_ key: String, enabled: Bool) {
+        guard !busy, catalog.contains(where: { serverKey($0) == key }),
+              disabledServers.contains(key) == enabled else { return }
+        if enabled { disabledServers.remove(key) } else { disabledServers.insert(key) }
+        UserDefaults.standard.set(disabledServers.sorted(), forKey:"disabledServers")
+        let pinnedElsewhere = !server.isEmpty && "host:" + server != key
+        reconcileSelection()
+        if !pinnedElsewhere && (running || switching) {
+            let resume = catalog.contains(where: isEnabled)
+            stop()
+            if resume { toggle() }
+        }
+    }
     @Published private(set) var active = ""
     @Published private(set) var healthKnown = false
     @Published var activeRoute = ""
@@ -256,6 +288,7 @@ enum LocalProfiles {
             catalog = await Task.detached { LocalProfiles.catalog() }.value
             reconcileSelection()
             busy = false
+            if CommandLine.arguments.contains("--connect") { toggle() }
         }
     }
 
@@ -267,21 +300,41 @@ enum LocalProfiles {
             priority = kept
             UserDefaults.standard.set(kept, forKey:"profilePriority")
         }
-        let matching = catalog.filter { $0["endpoint"] as? String == server }
+        let eligible = catalog.filter(isEnabled)
+        let matching = eligible.filter { $0["endpoint"] as? String == server }
         if !server.isEmpty && !matching.contains(where: { $0["id"] as? String == selected }) {
             selected = matching.first?["id"] as? String ?? ""
             if selected.isEmpty { server = "" }
-        } else if server.isEmpty && !ids.contains(selected) {
+        } else if server.isEmpty && !eligible.contains(where: { $0["id"] as? String == selected }) {
             selected = ""
         } else { return }
         UserDefaults.standard.set(selected, forKey:"selectedProfile")
         UserDefaults.standard.set(server, forKey:"selectedServer")
+    }
+    var claudeAvailable: Bool {
+        running && !busy && !switching && wholeMac && tunnelReady && server == "185.216.44.33" &&
+        catalog.contains { $0["id"] as? String == active && $0["endpoint"] as? String == server }
     }
     func refreshHealth() {
         guard running && !switching,
               let data = try? Data(contentsOf:healthFile),
               let json = (try? JSONSerialization.jsonObject(with:data)) as? [String:Any],
               let ids = json["Active"] as? [String], let id = ids.first else { return }
+        if wholeMac {
+            if !bridgeAttempted && !bridge.pending && !id.isEmpty, let child=process, let resources=Bundle.main.resourceURL {
+                bridgeAttempted=true
+                do {
+                    let handoff = try String(contentsOf:URL(fileURLWithPath:healthFile.path+".tun"),encoding:.utf8)
+                    guard let port=Int(handoff) else { throw CocoaError(.fileReadCorruptFile) }
+                    try bridge.start(resources:resources,port:port,token:bridgeToken,endpoints:catalog.compactMap{$0["endpoint"] as? String},corePID:child.processIdentifier) { [weak self,weak child] problem in
+                        guard let self, self.process === child, self.running else {return}
+                        self.stop(); self.message=problem
+                    }
+                } catch { stop(); message="Не удалось запустить системный туннель"; return }
+            }
+            let ready=bridge.established
+            if ready != tunnelReady { tunnelReady=ready }
+        }
         if !healthKnown { healthKnown = true }
         if active != id { active = id }
         let name = catalog.first(where:{ $0["id"] as? String == id })?["name"] as? String ?? id
@@ -302,18 +355,18 @@ enum LocalProfiles {
 
     func connectPrioritized(_ id: String) {
         guard !running, !busy, !id.isEmpty,
-              catalog.contains(where:{ $0["id"] as? String == id }) else { return }
+              catalog.contains(where:{ isEnabled($0) && $0["id"] as? String == id }) else { return }
         selectProfile(id)
         toggle()
     }
 
     func connectServer(_ id:String){
-        guard !busy, let host=catalog.first(where:{$0["id"] as? String==id})?["endpoint"] as? String,!host.isEmpty else{return}
+        guard !busy, let host=catalog.first(where:{isEnabled($0) && $0["id"] as? String==id})?["endpoint"] as? String,!host.isEmpty else{return}
         selectProfile(id,server:host)
         if !running {toggle()}
     }
     func selectProfile(_ id: String, server host:String = "") {
-        guard !busy, host != server || (host.isEmpty && id != selected), id.isEmpty || catalog.contains(where:{ $0["id"] as? String == id }) else { return }
+        guard !busy, host != server || (host.isEmpty && id != selected), id.isEmpty || catalog.contains(where:{ isEnabled($0) && $0["id"] as? String == id }) else { return }
         UserDefaults.standard.set(id, forKey:"selectedProfile")
         UserDefaults.standard.set(host,forKey:"selectedServer")
         server=host
@@ -419,9 +472,21 @@ enum LocalProfiles {
 
     func toggle() {
         if running { stop(); return }
-        guard !busy, count>0, let tools = Bundle.main.resourceURL else { return }
+        guard !busy, count>0, catalog.contains(where:isEnabled), let tools = Bundle.main.resourceURL else { return }
+        if process != nil {
+            // A previous stop is still releasing the listener and its engines.
+            switching = true
+            running = true
+            return
+        }
+        if wholeMac, MacTunnel.internetInterface()?.hasPrefix("utun")==true && !bridge.pending {
+            message="Отключите другой VPN и повторите подключение"
+            return
+        }
         healthFile = LocalProfiles.home.appendingPathComponent(".journey-" + UUID().uuidString + ".json")
         let sessionHealth = healthFile
+        bridgeAttempted=false
+        tunnelReady=false
         activeRoute = ""
         active = ""
         healthKnown = false
@@ -429,6 +494,20 @@ enum LocalProfiles {
         child.executableURL = tools.appendingPathComponent("route-client")
         child.arguments = ["-config",LocalProfiles.directory.appendingPathComponent("profiles.json").path,
                            "-engines",tools.appendingPathComponent("engines").path,"-status",healthFile.path]
+        if wholeMac {
+            bridgeToken=UUID().uuidString
+            child.environment=ProcessInfo.processInfo.environment.merging(["ROUTE_TUN_SESSION":bridgeToken]) { _,new in new }
+            child.arguments?.append("-mac-tun")
+            child.standardInput = Pipe()
+        }
+        if !disabledServers.isEmpty { child.arguments?.append(contentsOf:["-disabled-servers",disabledServers.sorted().joined(separator:",")]) }
+        if UserDefaults.standard.bool(forKey:"appFirewallProxy") {
+            child.arguments?.append("-mac-apps")
+            if UserDefaults.standard.bool(forKey:"chromeYandexViaChisinau") {
+                child.arguments?.append("-chrome-yandex")
+            }
+            child.standardInput = Pipe()
+        }
         if let data=try? JSONSerialization.data(withJSONObject:tunnelOptions){
             child.arguments?.append(contentsOf:["-advanced",String(decoding:data,as:UTF8.self)])
         }
@@ -441,12 +520,17 @@ enum LocalProfiles {
             try? FileManager.default.removeItem(at:sessionHealth)
             Task { @MainActor in
                 guard let self, self.process === child else { return }
+                self.bridge.stop(); self.tunnelReady=false
+                let wasRunning = self.running
                 self.process = nil
                 self.running = false
+                self.activeRoute = ""
+                self.active = ""
+                self.healthKnown = false
                 if self.switching {
                     self.switching = false
                     self.toggle()
-                } else {
+                } else if wasRunning {
                     self.message = "Прокси завершил работу"
                 }
             }
@@ -460,8 +544,8 @@ enum LocalProfiles {
     }
 
     func stop() {
+        bridge.stop(); tunnelReady=false
         if process?.isRunning == true { process?.terminate() }
-        process=nil
         switching=false
         running=false
         active=""
@@ -543,15 +627,19 @@ struct JourneyBrowser: NSViewRepresentable {
         func update(_ view:WKWebView) {
             guard loaded else {return}
             let model = parent.model
-            let phase = model.running ? (model.activeRoute.isEmpty ? "travel" : "connected") : "home"
+            let phase = model.running ? (model.activeRoute.isEmpty || (model.wholeMac && !model.tunnelReady) ? "travel" : "connected") : "home"
             var status = model.running ? (model.activeRoute.isEmpty ? routeText("Поиск маршрута") : routeText("SOCKS5 подключён")) : routeText(model.message)
             if model.running && model.healthKnown && model.active.isEmpty && !model.selected.isEmpty {
                 status = model.server.isEmpty ? routeText("Профиль недоступен") : routeText("Ищем рабочий протокол")
             }
+            if model.running && model.wholeMac {
+                status = routeText(model.tunnelReady ? "Системный туннель подключён" : model.active.isEmpty ? "Поиск маршрута" : "Открываем системный туннель")
+            }
             let state: [String:Any] = ["phase":phase,"status":status,"count":model.count,
                 "platform":"macos","language":InterfaceLanguage.current.rawValue,"tunnelOptions":model.tunnelOptions,"activeSocks":model.activeSocks,"version":ReleaseUpdate.version,"checking":model.checkingUpdate,
-                "route":model.activeRoute,"busy":model.busy,"still":parent.still,
-                "catalog":model.catalog,"active":model.active,"selected":model.selected,"server":model.server,"priority":model.priority]
+                "appProxyPort":model.appProxyPort,"route":model.activeRoute,"busy":model.busy,"still":parent.still,
+                "appFirewallProxy":UserDefaults.standard.bool(forKey:"appFirewallProxy"),"claudeAvailable":model.claudeAvailable,
+                "disabledServers":model.disabledServers.sorted(),"wholeMac":model.wholeMac,"catalog":model.catalog,"active":model.active,"selected":model.selected,"server":model.server,"priority":model.priority]
             guard let data = try? JSONSerialization.data(withJSONObject:state,options:.sortedKeys), data != last else {return}
             last = data
             view.callAsyncJavaScript("window.routeState(s)",arguments:["s":state],in:nil,in:.page,completionHandler:nil)
@@ -583,12 +671,77 @@ struct JourneyBrowser: NSViewRepresentable {
             case "select": model.selectProfile(body["value"] ?? "")
             case "tunnel-options": model.saveTunnel(body["value"] ?? "")
             case "priority": model.saveProfilePriority(body["value"] ?? "")
+            case "disable-server", "enable-server": model.setServer(body["value"] ?? "", enabled:action == "enable-server")
             case "connect-server": model.connectServer(body["value"] ?? "")
             case "connect-priority": model.connectPrioritized(body["value"] ?? "")
             case "connect": if !model.running {model.toggle()}
             case "disconnect": if model.running {model.stop()}
             case "motion": parent.still=body["value"]=="true"
             case "update": Task {await model.checkUpdate()}
+            case "whole-mac": model.setWholeMac(body["value"]=="true")
+            case "app-firewall-proxy":
+                guard !model.running else {return}
+                UserDefaults.standard.set(body["value"]=="true",forKey:"appFirewallProxy")
+                update(view)
+            case "launch-proxied":
+                let apps = ["chrome":"com.google.Chrome","claude":"com.anthropic.claudefordesktop"]
+                guard let id=apps[body["value"] ?? ""],UserDefaults.standard.bool(forKey:"appFirewallProxy") else {return}
+                let isClaude = id == "com.anthropic.claudefordesktop"
+                guard !isClaude || model.claudeAvailable else { return }
+                func feedback(_ key:String) {
+                    view.callAsyncJavaScript("window.routeAppFeedback(msg)",arguments:["msg":routeText(key)],in:nil,in:.page,completionHandler:nil)
+                }
+                guard NSRunningApplication.runningApplications(withBundleIdentifier:id).isEmpty else {
+                    feedback("Полностью закройте приложение и повторите запуск."); return
+                }
+                guard let url=NSWorkspace.shared.urlForApplication(withBundleIdentifier:id) else {
+                    feedback("Приложение не установлено."); return
+                }
+                let proxy=isClaude ? "http://127.0.0.1:17690" : "http://127.0.0.1:17689"
+                let launch=NSWorkspace.OpenConfiguration()
+                if id == "com.google.Chrome" {
+                    launch.arguments=["--proxy-server="+proxy,"--proxy-bypass-list=<-loopback>","--disable-quic",
+                                      "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                                      "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"]
+                }
+                launch.environment=["HTTP_PROXY":proxy,"HTTPS_PROXY":proxy,"ALL_PROXY":proxy,"NO_PROXY":"",
+                                    "http_proxy":proxy,"https_proxy":proxy,"all_proxy":proxy,"no_proxy":""]
+                Task { @MainActor in
+                    if isClaude {
+                        let verified = await Task.detached {
+                            let check = Process(), output = Pipe()
+                            check.executableURL = URL(fileURLWithPath:"/usr/bin/curl")
+                            check.arguments = ["-q","--fail","--silent","--max-time","7","--max-filesize","4096",
+                                               "--proxy",proxy,"--noproxy","","https://www.cloudflare.com/cdn-cgi/trace"]
+                            check.standardOutput = output
+                            check.standardError = FileHandle.nullDevice
+                            do { try check.run() } catch { return false }
+                            let data = output.fileHandleForReading.readDataToEndOfFile()
+                            check.waitUntilExit()
+                            return check.terminationStatus == 0 && String(decoding:data,as:UTF8.self).split(separator:"\n").contains("ip=185.216.44.33")
+                        }.value
+                        guard verified && model.claudeAvailable else {
+                            feedback("Профиль недоступен"); return
+                        }
+                    }
+                    NSWorkspace.shared.openApplication(at:url,configuration:launch) { _, error in
+                        if error != nil {Task { @MainActor in feedback("Не удалось открыть приложение.") }}
+                    }
+                }
+            case "copy-app-proxy", "configure-telegram":
+                let port=model.appProxyPort
+                let result:String
+                if action=="copy-app-proxy" {
+                    let pasteboard=NSPasteboard.general
+                    pasteboard.clearContents()
+                    result=pasteboard.setString("127.0.0.1:\(port)",forType:.string)
+                        ? "Адрес скопирован" : "Не удалось скопировать адрес"
+                } else {
+                    let link=URL(string:"tg://socks?server=127.0.0.1&port=\(port)")!
+                    result=NSWorkspace.shared.urlForApplication(toOpen:link) != nil && NSWorkspace.shared.open(link)
+                        ? "Подтвердите прокси в Telegram" : "Откройте настройки прокси в Telegram и введите адрес вручную."
+                }
+                view.callAsyncJavaScript("window.routeAppFeedback(msg)",arguments:["msg":routeText(result)],in:nil,in:.page,completionHandler:nil)
             case "activate":
                 Task {let (ok,info)=await model.activate(body["value"] ?? "")
                     view.callAsyncJavaScript("window.routeImportResult(ok,info)",arguments:["ok":ok,"info":info],in:nil,in:.page,completionHandler:nil)}
@@ -657,18 +810,22 @@ struct RouteWindow: App {
     }
 }
 @main struct RouteProgram {
-    static func main() async {
-        if CommandLine.arguments.count == 2 && CommandLine.arguments[1] == "--activate" {
+    @MainActor static func main() {
+        guard Array(CommandLine.arguments.dropFirst()) == ["--activate"] else {
+            RouteWindow.main()
+            return
+        }
+        Task {
             do {
                 guard let code = readLine() else { throw ActivationError.code }
                 let count = try await LocalProfiles.activate(code,into:LocalProfiles.directory)
                 print("Profiles imported: \(count)")
+                exit(0)
             } catch {
                 fputs(error.localizedDescription+"\n",stderr)
                 exit(1)
             }
-        } else {
-            await MainActor.run { RouteWindow.main() }
         }
+        dispatchMain()
     }
 }

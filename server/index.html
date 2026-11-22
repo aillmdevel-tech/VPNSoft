@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Маршрут — загрузка и инструкция для macOS</title>
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, sans-serif; background: #102326; color: #eff5ed; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-size: 17px; line-height: 1.58; }
+    main { max-width: 45rem; margin: auto; padding: clamp(2rem, 6vw, 5rem) 1.25rem; }
+    h1, h2, h3 { line-height: 1.2; text-wrap: balance; }
+    h1 { font-size: clamp(2.5rem, 7vw, 4rem); margin: 0; }
+    h2 { font-size: 1.75rem; margin: 0 0 1rem; }
+    h3 { font-size: 1.16rem; margin: 1.75rem 0 .5rem; }
+    p { margin: .65rem 0; }
+    section { border-top: 1px solid #54716c; margin-top: 2rem; padding-top: 1.75rem; }
+    a { color: #b4f3ce; text-underline-offset: .2em; }
+    a:focus-visible { outline: 3px solid #f6ce89; outline-offset: 4px; }
+    .downloads { display: flex; gap: .75rem; flex-wrap: wrap; margin: 1.25rem 0; }
+    .downloads a { border: 1px solid #83aa99; border-radius: .65rem; padding: .65rem 1rem; text-decoration: none; }
+    .downloads a:first-child { color: #102326; background: #c8ebce; font-weight: 650; }
+    li { margin: .5rem 0; }
+    ol, ul { padding-left: 1.5rem; }
+    code { overflow-wrap: anywhere; font-size: .95em; }
+    footer { margin-top: 2rem; color: #becfc9; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Маршрут</h1>
+  <p>Скачайте клиент и добавьте VPN-профили по шестизначному коду или из ZIP-архива.</p>
+  <nav class="downloads" aria-label="Скачать приложение">
+    <a href="/route-macos.zip">Скачать для macOS · 0.53</a>
+    <a href="/route.apk">Скачать для Android · 0.53</a>
+  </nav>
+  <p>Для Mac с чипом Apple. Режим «Туннель для всего Mac» в этой сборке требует macOS 26 или новее.</p>
+  <p><a href="#macos-guide">Инструкция для macOS</a> · <a href="https://objective-see.org/products/lulu.html">LuLu на сайте Objective-See</a></p>
+
+  <section id="macos-guide" aria-labelledby="guide-title">
+    <h2 id="guide-title">Как пользоваться на Mac</h2>
+    <ol>
+      <li><strong>Установите приложение.</strong> Откройте скачанный ZIP, перенесите «Маршрут» в папку «Программы» и запустите. Если macOS запросит разрешение на открытие, проверьте источник загрузки. Официальный адрес этой сборки — <code>route.centv.ru</code>.</li>
+      <li><strong>Добавьте профили.</strong> При отключённом соединении нажмите <strong>+ → Код доступа</strong>, введите свои шесть цифр и нажмите «Получить профили». Если у вас уже есть архив профилей, откройте настройки кнопкой с лисом и выберите «Импортировать ZIP-архив».</li>
+      <li><strong>Включите туннель для всего Mac.</strong> Откройте <strong>Лис → Расширенные настройки VPN → Туннель для всего Mac</strong>. Отключите другой активный VPN, выберите город на глобусе и подтвердите системный запрос администратора на своём Mac.</li>
+      <li><strong>Проверьте соединение.</strong> Дождитесь надписи «Системный туннель подключён». Нажатие на город выбирает конкретный сервер, а на принца — первый доступный сервер по приоритету. При обычной маршрутизации российские адреса и локальная сеть идут напрямую. Кнопка с домиком отключает соединение.</li>
+    </ol>
+    <h3>Как обновить приложение или профили</h3>
+    <p>Для новой версии откройте <strong>Лис → Проверить обновления</strong>. Скачайте ZIP, завершите «Маршрут», замените приложение в папке «Программы» и подключитесь снова. Чтобы заново получить профили, отключите соединение и выберите <strong>Лис → Обновить профили по коду</strong>.</p>
+  </section>
+
+  <section id="lulu" aria-labelledby="lulu-title">
+    <h2 id="lulu-title">Доступ к сети только через VPN</h2>
+    <p>LuLu — отдельный сетевой фильтр для macOS. Он нужен, если Chrome или Claude должны терять доступ к интернету при отключении «Маршрута». Сам VPN работает и без LuLu.</p>
+    <ol>
+      <li><a href="https://objective-see.org/products/lulu.html">Скачайте LuLu у разработчика</a>, перенесите LuLu в «Программы» и откройте. По подсказкам LuLu включите его сетевое расширение в настройках macOS и подтвердите добавление сетевого фильтра.</li>
+      <li>При отключённом VPN откройте <strong>Лис → Привязка приложений</strong> и включите «Отдельный порт для приложений с фильтром LuLu».</li>
+      <li>В правилах LuLu для Chrome и его помощников разрешите только <code>127.0.0.1:17689</code>, для Claude и его помощников — только <code>127.0.0.1:17690</code>. Для каждой группы заблокируйте остальные исходящие соединения. Проверьте общие исключения для DNS и localhost: они могут разрешать трафик в обход этих правил.</li>
+      <li>Полностью завершите Chrome или Claude, подключите VPN и запустите нужное приложение из <strong>«Привязки приложений»</strong>. Для Claude в этой сборке нужен Вильнюс. На новом Mac администратору также нужно задать в управляемых настройках Claude Desktop параметр <code>egressProxyUrl</code> со значением <code>http://127.0.0.1:17690</code>.</li>
+    </ol>
+    <p><strong>Проверка блокировки.</strong> Отключите «Маршрут» и откройте новую страницу в защищённом приложении. Запрос должен завершиться ошибкой. Подключитесь снова и повторите загрузку. Если страница открылась без VPN, проверьте правила LuLu для приложения и его сетевых помощников.</p>
+  </section>
+  <footer><small>Для учёта загрузок сайт использует cookie браузера. При получении профилей приложение передаёт случайный ID установки, версию приложения и модель или тип устройства.</small></footer>
+</main>
+</body>
+</html>

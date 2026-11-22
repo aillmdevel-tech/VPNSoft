@@ -20,8 +20,13 @@ python3 locales/build.py "$res/journey" "$res"
 cp -R "$engines" "$res/engines"
 GOCACHE="$work/cache" CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go -C profiletool build -trimpath -ldflags '-s -w' -o "$res/profiletool" .
 GOCACHE="$work/cache" GO111MODULE=off CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags '-s -w' -o "$res/route-client" .
-swiftc -O -parse-as-library -target arm64-apple-macos13 -module-cache-path "$work/swift-cache" macos/Route.swift -o "$app/Contents/MacOS/Route"
+cp ru.txt "$res/ru.txt"
+codesign --force --sign - "$res/engines/sing-box"
+digest=$(/usr/bin/shasum -a 256 "$res/engines/sing-box" | /usr/bin/cut -d" " -f1)
+print -r -- "let macTunnelEngineDigest = \"$digest\"" > "$work/TunnelDigest.swift"
+swiftc -O -parse-as-library -target arm64-apple-macos13 -module-cache-path "$work/swift-cache" macos/Route.swift macos/MacTunnel.swift "$work/TunnelDigest.swift" -o "$app/Contents/MacOS/Route"
 codesign --force --deep --sign - "$app"
 codesign --verify --deep --strict "$app"
+[[ "$digest" == "$(/usr/bin/shasum -a 256 "$res/engines/sing-box" | /usr/bin/cut -d" " -f1)" ]]
 ditto -c -k --keepParent "$app" "$work/Route-macOS-arm64.zip"
 

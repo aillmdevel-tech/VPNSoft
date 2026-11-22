@@ -46,6 +46,64 @@ func TestCityFallback(t *testing.T) {
 	t.Run("other endpoint excluded", func(t *testing.T) { checkStandby(t, "", "", "192.0.2.12", false) })
 }
 
+func TestMacAppsDenyDirectAndUnverifiedProfiles(t *testing.T) {
+	router := router{profiles: []profile{{ID: "local", Kind: "external", Port: 1}}}
+	for _, target := range []string{"127.0.0.1:80", "[::1]:80", "example.ru:443", "example.com:443"} {
+		if _, err := router.dialPolicy(context.Background(), target, "mac-app"); err == nil || err.Error() != "no reachable upstream" {
+			t.Fatalf("unexpected protected route for %s: %v", target, err)
+		}
+	}
+}
+
+func TestChromeYandexRuleIsScopedAndFailsClosed(t *testing.T) {
+	r := router{yandexRule: true}
+	for _, tc := range []struct{ target, binding, want string }{
+		{"SsO.Passport.Yandex.RU.:443", "mac-app", "Yandex VPN profile unavailable"},
+		{"ya.ru:443", "mac-app", "Yandex VPN profile unavailable"},
+		{"yandex.md:443", "mac-app", "Yandex VPN profile unavailable"},
+		{"notyandex.ru:443", "mac-app", "no reachable upstream"},
+		{"yandex.ru.example.com:443", "mac-app", "no reachable upstream"},
+		{"yandex.ru:443", "mac-claude", "no reachable upstream"},
+	} {
+		if _, err := r.dialPolicy(context.Background(), tc.target, tc.binding); err == nil || err.Error() != tc.want {
+			t.Errorf("%s %s: got %v", tc.binding, tc.target, err)
+		}
+	}
+}
+
+func TestClaudeRejectsOtherRoutes(t *testing.T) {
+	for _, scenario := range []struct {
+		selected, endpoint string
+		ready              bool
+	}{
+		{"", claudeServer, true},
+		{"176.123.5.151", claudeServer, true},
+		{claudeServer, "176.123.5.151", true},
+		{claudeServer, claudeServer, false},
+	} {
+		probe, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := router{ready: scenario.ready, server: scenario.selected, servers: map[string]string{"p": scenario.selected},
+			profiles: []profile{{ID: "p", Port: probe.Addr().(*net.TCPAddr).Port}}, appEngines: map[string]string{"p": scenario.endpoint}}
+		r.selected[0] = "p"
+		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		_, err = r.dialPolicy(ctx, "example.ru:443", "mac-claude")
+		cancel()
+		l := probe.(*net.TCPListener)
+		l.SetDeadline(time.Now().Add(10 * time.Millisecond))
+		conn, acceptErr := l.Accept()
+		probe.Close()
+		if conn != nil {
+			conn.Close()
+		}
+		if err == nil || acceptErr == nil {
+			t.Fatalf("unexpected upstream connection for %+v", scenario)
+		}
+	}
+}
+
 func checkStandby(t *testing.T, manual, binding, server string, fallback bool) {
 	t.Helper()
 	closed, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -144,5 +202,31 @@ func TestVpnOnlyForbidsDirectFallback(t *testing.T) {
 	if err == nil {
 		conn.Close()
 		t.Fatal("protected destination escaped through direct route")
+	}
+}
+
+func TestMacTunnelRejectsRemoteUDPRelay(t *testing.T) {
+	for _, tc := range []struct {
+		host byte
+		ok   bool
+	}{{127, true}, {0, true}, {192, false}} {
+		client, engine := net.Pipe()
+		go func() {
+			defer engine.Close()
+			var b [10]byte
+			if _, err := io.ReadFull(engine, b[:3]); err != nil {
+				return
+			}
+			engine.Write([]byte{5, 0})
+			if _, err := io.ReadFull(engine, b[:]); err != nil || b[1] != 3 {
+				return
+			}
+			engine.Write([]byte{5, 0, 0, 1, tc.host, 0, 0, 0, 0x42, 0x42})
+		}()
+		addr, err := localUDPRelay(client, "")
+		client.Close()
+		if (err == nil) != tc.ok || tc.ok && !addr.Addr().IsLoopback() {
+			t.Fatalf("host %d: %v %v", tc.host, addr, err)
+		}
 	}
 }

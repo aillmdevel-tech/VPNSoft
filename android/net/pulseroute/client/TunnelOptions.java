@@ -2,6 +2,10 @@ package net.pulseroute.client;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.os.Build;
+import android.system.Os;
+import android.system.OsConstants;
+import java.net.InetAddress;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -43,15 +47,30 @@ final class TunnelOptions {
         return new JSONObject(advanced.toString()).put("mode",proxyOnly?"proxy":"vpn").put("routes",routes).put("lan",shareLan?"wifi":"off").put("exclude",excludeLan?"lan":"none").put("mtu", mtu).put("dns", dns).put("cache", cache).put("tcp", tcp).put("udp", udp);
     }
 
-    static android.net.IpPrefix prefix(String text){
-        String[] fields=text.split("/",-1);
-        if(fields.length!=2 || !android.net.InetAddresses.isNumericAddress(fields[0]) || !fields[1].matches("[0-9]{1,3}"))return null;
-        try{
-            java.net.InetAddress addr=android.net.InetAddresses.parseNumericAddress(fields[0]);
-            int bits=Integer.parseInt(fields[1]);
-            if(bits<1 || bits>addr.getAddress().length*8)return null;
-            return new android.net.IpPrefix(addr,bits);
-        }catch(IllegalArgumentException e){return null;}
+    private static InetAddress numericAddress(String text) {
+        if (Build.VERSION.SDK_INT >= 29) {
+            try {
+                return android.net.InetAddresses.parseNumericAddress(text);
+            } catch (IllegalArgumentException e) {
+                return null;
+            }
+        }
+        int family = text.contains(":") ? OsConstants.AF_INET6 : OsConstants.AF_INET;
+        return Os.inet_pton(family, text);
+    }
+
+    private static int prefixLength(InetAddress address, String length) {
+        if (address == null || !length.matches("[0-9]{1,3}")) return -1;
+        int bits = Integer.parseInt(length);
+        return bits >= 1 && bits <= address.getAddress().length * 8 ? bits : -1;
+    }
+
+    static android.net.IpPrefix prefix(String text) {
+        String[] fields = text.split("/", -1);
+        if (fields.length != 2) return null;
+        InetAddress address = numericAddress(fields[0]);
+        int bits = prefixLength(address, fields[1]);
+        return bits > 0 ? new android.net.IpPrefix(address, bits) : null;
     }
 
     static void save(Context context, String payload) {
@@ -64,13 +83,16 @@ final class TunnelOptions {
             String dns = values.getString("dns");
             if (mtu != 1280 && mtu != 1400 && mtu != 1420 && mtu != 1500) return;
             if (cache != 1024 && cache != 4096 && cache != 8192) return;
-            if (!dns.equals("auto") && !android.net.InetAddresses.isNumericAddress(dns)) return;
+            if (!dns.equals("auto") && numericAddress(dns) == null) return;
             String routes=values.optString("routes","").trim();
             if(routes.length()>2048)return;
             if(!routes.isEmpty()){
                 String[] entries=routes.split("[,\\s]+");
                 if(entries.length>32)return;
-                for(String entry:entries)if(prefix(entry)==null)return;
+                for (String entry : entries) {
+                    String[] fields = entry.split("/", -1);
+                    if (fields.length != 2 || prefixLength(numericAddress(fields[0]), fields[1]) < 1) return;
+                }
             }
             JSONObject advanced=new JSONObject();
             for(String key:new String[]{"engineDNS","http","socks","sniff","mux","ip","fragment","method","timeout","interval"})
