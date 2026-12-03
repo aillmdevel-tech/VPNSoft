@@ -4,15 +4,15 @@ $ErrorActionPreference = 'Stop'
 $root = (New-Item -ItemType Directory -Force -Path $Destination).FullName
 $engines = (New-Item -ItemType Directory -Force -Path (Join-Path $root 'engines')).FullName
 
-function Download-Release([string]$Uri, [string]$Sha256) {
+function Download-Release([string]$Uri, [string]$Hash, [string]$Algorithm = 'SHA256') {
     $file = Join-Path $root ([IO.Path]::GetFileName($Uri))
     if (!(Test-Path -LiteralPath $file -PathType Leaf)) {
         & curl.exe --fail --silent --show-error --location --retry 3 --output ($file + '.tmp') $Uri
         if ($LASTEXITCODE -ne 0) { throw "Download failed: $Uri" }
         [IO.File]::Move($file + '.tmp', $file, $true)
     }
-    if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $Sha256) {
-        throw "SHA-256 mismatch: $file"
+    if ((Get-FileHash -LiteralPath $file -Algorithm $Algorithm).Hash -ne $Hash) {
+        throw "$Algorithm mismatch: $file"
     }
     return $file
 }
@@ -37,6 +37,9 @@ $wintun = Expand-Release 'https://www.wintun.net/builds/wintun-0.14.1.zip' `
     '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51' 'wintun'
 $electron = Expand-Release "$gh/electron/electron/releases/download/v45.5.0/electron-v45.5.0-win32-x64.zip" `
     '20155c8b8aa5b1f575f3757bdf21490e0bac2f19a65a26ce9ba99bcf9f2c69bd' 'electron'
+$dotnet = Download-Release 'https://builds.dotnet.microsoft.com/dotnet/Runtime/10.0.15/dotnet-runtime-10.0.15-win-x64.zip' `
+    '06f0bedd59ae4ac722ada805a6d6bbf605bcdc790c71f59b7003878072902b5cde5dec8c40c0baa81192660d4748e9d79afdbdcb0c0ea9d6b821d0a044c4c6dd' 'SHA512'
+Expand-Archive -LiteralPath $dotnet -DestinationPath (Join-Path $root 'dotnet') -Force
 
 foreach ($file in @('xray.exe', 'geoip.dat', 'geosite.dat')) {
     Copy-Item -LiteralPath (Join-Path $xray $file) -Destination $engines

@@ -20,11 +20,11 @@
 
 ```powershell
 ./windows/fetch-build-inputs.ps1 -Destination build/inputs
-./build-windows.ps1 -Engines build/inputs/engines -ElectronRuntime build/inputs/electron -OutputDir build/VPNSoft-Windows-x64
+./build-windows.ps1 -Engines build/inputs/engines -ElectronRuntime build/inputs/electron -DotnetRuntime build/inputs/dotnet -OutputDir build/VPNSoft-Windows-x64
 node windows/smoke-test.cjs build/VPNSoft-Windows-x64
 ```
 
-Сценарий загрузки сверяет SHA-256 архивов Windows. Проверка macOS использует движки из официального комплекта 0.53, сверенного по SHA-256. При смене upstream-версии или архива обновите закреплённый хеш либо передайте каталог собственных проверенных движков в `build_macos.zsh`.
+Сценарий загрузки сверяет контрольные суммы архивов Windows, включая .NET Runtime. Проверка macOS использует движки из официального комплекта 0.53, сверенного по SHA-256. При смене upstream-версии или архива обновите закреплённый хеш либо передайте каталог собственных проверенных движков в `build_macos.zsh`.
 
 ## Планета и персонажи
 

@@ -1,7 +1,8 @@
 param(
     [Parameter(Mandatory = $true)][string]$Engines,
     [Parameter(Mandatory = $true)][string]$OutputDir,
-    [string]$ElectronRuntime
+    [string]$ElectronRuntime,
+    [string]$DotnetRuntime
 )
 
 $ErrorActionPreference = 'Stop'
@@ -26,12 +27,18 @@ if ($ElectronRuntime) {
     if (!(Test-Path -LiteralPath (Join-Path $runtime 'electron.exe') -PathType Leaf)) {
         throw 'Missing Electron Windows x64 distribution'
     }
+    if ($DotnetRuntime -and !(Test-Path -LiteralPath (Join-Path $DotnetRuntime 'dotnet.exe') -PathType Leaf)) {
+        throw 'Missing .NET Windows x64 runtime'
+    }
 }
 New-Item -ItemType Directory -Path $out | Out-Null
 $payload = $out
 if ($ElectronRuntime) {
     Copy-Item -Path (Join-Path $runtime '*') -Destination $out -Recurse
     Rename-Item -LiteralPath (Join-Path $out 'electron.exe') -NewName 'VPNSoft.exe'
+    if ($DotnetRuntime) {
+        Copy-Item -LiteralPath (Resolve-Path -LiteralPath $DotnetRuntime).Path -Destination (Join-Path $out 'dotnet') -Recurse
+    }
     $wer = Join-Path $out 'electron_wer.dll'
     if (Test-Path -LiteralPath $wer) {
         Rename-Item -LiteralPath $wer -NewName 'VPNSoft_wer.dll'
@@ -50,6 +57,7 @@ if ($ElectronRuntime) {
     Copy-Item -LiteralPath (Join-Path $root 'windows/broker.cjs') -Destination $payload
     Copy-Item -LiteralPath (Join-Path $root 'windows/icon.png') -Destination $payload
     Copy-Item -LiteralPath (Join-Path $root 'windows/Install-Service.cmd') -Destination $out
+    Copy-Item -LiteralPath (Join-Path $root 'windows/Setup-VPNSoft.cmd') -Destination $out
     Copy-Item -LiteralPath (Join-Path $root 'windows/README-EXE.md') -Destination (Join-Path $out 'README.md')
     & dotnet publish (Join-Path $root 'windows/broker/VPNSoft.Service.csproj') -c Release -o (Join-Path $payload 'broker') --nologo
     if ($LASTEXITCODE -ne 0) { throw 'Could not build the VPNSoft Windows service' }

@@ -23,9 +23,23 @@ jobs:
       - name: Fetch and verify Windows build inputs
         run: ./windows/fetch-build-inputs.ps1 -Destination build/inputs
       - name: Package Windows x64
-        run: ./build-windows.ps1 -Engines build/inputs/engines -ElectronRuntime build/inputs/electron -OutputDir build/VPNSoft-Windows-x64
+        run: ./build-windows.ps1 -Engines build/inputs/engines -ElectronRuntime build/inputs/electron -DotnetRuntime build/inputs/dotnet -OutputDir build/VPNSoft-Windows-x64
       - name: Smoke-test Windows host
         run: node windows/smoke-test.cjs build/VPNSoft-Windows-x64
+      - name: Verify the native Windows installer
+        run: |
+          $bundle = (Resolve-Path build/VPNSoft-Windows-x64).Path
+          $dotnet = Join-Path $bundle 'dotnet/dotnet.exe'
+          $broker = Join-Path $bundle 'resources/app/broker/VPNSoft.Service.dll'
+          $owner = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          & $dotnet $broker --preflight
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $dotnet $broker --install $owner
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-Service VPNSoftJourney).Status -ne 'Running') { throw 'VPNSoftJourney did not start' }
+          & $dotnet $broker --install $owner
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-Service VPNSoftJourney).Status -ne 'Running') { throw 'VPNSoftJourney did not start after upgrade' }
       - name: Archive the Windows application
         run: Compress-Archive -LiteralPath build/VPNSoft-Windows-x64 -DestinationPath build/VPNSoft-Windows-x64.zip
       - uses: actions/upload-artifact@v4

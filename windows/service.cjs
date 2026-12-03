@@ -427,7 +427,7 @@ function reply(res, payload) {
 const defaultData = path.join(process.env.LOCALAPPDATA || __dirname, "VPNSoft", "Journey");
 
 async function startService({ dataDir = defaultData, port = 17681, desktop = false, desktopKey, autoConnect = false,
-  broker = null, pickApplications = null, install = null, resumeAtLaunch = false } = {}) {
+  broker = null, pickApplications = null, install = null, resumeAtLaunch = false, setupTun = false } = {}) {
   if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error("Invalid local UI port");
   const address = localhost + ":" + port;
   const origin = "http://" + address;
@@ -436,6 +436,9 @@ async function startService({ dataDir = defaultData, port = 17681, desktop = fal
   const windowsProxy = desktop ? new (require("./system-proxy.cjs").SystemProxy)(data) : null;
   const guard = desktop && !broker ? require("./internet-guard.cjs") : null;
   let brokerState = broker ? await broker.request("status").catch(() => null) : null;
+  if (setupTun && !brokerState) {
+    throw Object.assign(new Error("Служба TUN не ответила после установки. Проверьте службу VPNSoftJourney."), { code: "VPNSOFT_SETUP" });
+  }
   const legacyExit = broker ? await fs.readFile(path.join(__dirname, "protected-exit.json"), "utf8")
     .then(text => {
       const { ipv4 } = JSON.parse(text);
@@ -480,6 +483,13 @@ async function startService({ dataDir = defaultData, port = 17681, desktop = fal
     await fs.writeFile(prefsPath + ".tmp", JSON.stringify(value), { mode: 0o600 });
     await fs.rename(prefsPath + ".tmp", prefsPath);
   };
+  if (setupTun) {
+    prefs.connectionMode = "tun";
+    prefs.connectOnLogin = true;
+    await savePrefs();
+  }
+  let connectAfterImport = prefs.connectOnLogin === true && prefs.connectionMode === "tun" && store.profiles.length === 0;
+  if (connectAfterImport) status = "Импортируйте VPN-профиль";
   const catalog = async () => {
     const items = await store.catalog();
     for (const item of items) {
@@ -764,6 +774,7 @@ async function startService({ dataDir = defaultData, port = 17681, desktop = fal
     if (type === "connect") {
       await start();
     } else if (type === "disconnect") {
+      connectAfterImport = false;
       await stop();
     } else if (["server-enabled", "server-only", "servers-enable-all"].includes(type)) {
       await changeServerFilter(type, value);
@@ -833,7 +844,13 @@ async function startService({ dataDir = defaultData, port = 17681, desktop = fal
       }
       await savePrefs();
     } else if (["zip", "activate", "import", "subscribe", "delete"].includes(type)) {
-      return { ok: true, message: await change(type, value, bytes) };
+      const message = await change(type, value, bytes);
+      if (connectAfterImport && type !== "delete" && prefs.connectionMode === "tun" && store.profiles.length) {
+        connectAfterImport = false;
+        try { await start(); }
+        catch (error) { status = error instanceof TunError ? error.message : "Профиль сохранён. Не удалось запустить TUN"; }
+      }
+      return { ok: true, message };
     } else if (["copy-json", "profile-qr", "share-qr-image", "share"].includes(type)) {
       return { ok: true, data: await store.export(type, value) };
     } else {
@@ -893,7 +910,8 @@ async function startService({ dataDir = defaultData, port = 17681, desktop = fal
       resolve();
     });
   });
-  if ((autoConnect && (blocked || net.isIPv4(legacyExit))) || resumeAtLaunch) {
+  if (store.profiles.length && (setupTun || resumeAtLaunch ||
+      (autoConnect && (blocked || net.isIPv4(legacyExit) || (prefs.connectOnLogin === true && prefs.connectionMode === "tun"))))) {
     queue = start().catch(error => {
       status = error instanceof TunError ? error.message : "Не удалось подключиться при запуске";
       retryPinnedRoute();

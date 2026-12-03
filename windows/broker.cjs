@@ -17,20 +17,38 @@ const exec = promisify(execFile);
 async function installService() {
   const system = path.join(process.env.SystemRoot || "C:\\Windows", "System32");
   const programFiles = path.dirname(root);
-  const dotnet = path.join(programFiles, "dotnet", "dotnet.exe");
+  const bundledDotnet = path.join(path.dirname(process.execPath), "dotnet", "dotnet.exe");
+  const dotnet = fs.existsSync(bundledDotnet) ? bundledDotnet : path.join(programFiles, "dotnet", "dotnet.exe");
+  const shell = path.join(system, "WindowsPowerShell", "v1.0", "powershell.exe");
+  const ps = value => "'" + value.replaceAll("'", "''") + "'";
   const assembly = path.join(__dirname, "broker", "VPNSoft.Service.dll");
   if (!fs.existsSync(dotnet)) throw new Error("Для установки службы нужен x64-рантайм .NET 10");
   if (!fs.existsSync(assembly)) throw new Error("Файлы установщика VPNSoft отсутствуют");
+  const runtimes = await exec(dotnet, ["--list-runtimes"], { windowsHide: true, timeout: 8000 });
+  if (!/^Microsoft\.NETCore\.App 10\./m.test(runtimes.stdout))
+    throw new Error("Установите .NET 10 Runtime x64 для службы TUN");
+  if (isInstalled() && !isInstalledClient()) {
+    const command = "@(Get-Process VPNSoft -ErrorAction SilentlyContinue | Where-Object Path -eq " + ps(installedExe) + ").Count";
+    const processes = await exec(shell, ["-NoProfile", "-NonInteractive", "-Command", command], { windowsHide: true });
+    if (Number(processes.stdout.trim()) > 0) throw new Error("Закройте установленный VPNSoft через «Выйти» в трее и повторите установку");
+  }
+  try {
+    const probe = await exec(dotnet, [assembly, "--preflight"], { windowsHide: true, timeout: 12000 });
+    if (probe.stdout.trim() !== "VPNSOFT_SETUP_READY") throw new Error("VPNSOFT_SETUP_READY missing");
+  } catch (error) {
+    if (/0x800711c7|code integrity|application control|политика управления приложениями/i.test(error.stderr || error.message)) {
+      throw new Error("Windows заблокировала службу TUN. Для этой политики нужна сборка с доверенной подписью.");
+    }
+    throw new Error("Не удалось проверить службу TUN. Распакуйте весь архив и запустите установщик из новой папки.");
+  }
   const { stdout } = await exec(path.join(system, "whoami.exe"), ["/user", "/fo", "csv", "/nh"], { windowsHide: true });
   const sid = stdout.match(/"?(S-\d+(?:-\d+){2,})"?\s*$/)?.[1];
   if (!sid) throw new Error("Не удалось определить учётную запись Windows");
   const command = '"' + assembly + '" --install ' + sid;
-  const ps = value => "'" + value.replaceAll("'", "''") + "'";
   const script = "$ErrorActionPreference='Stop'; try { $p=Start-Process -FilePath " + ps(dotnet) +
     " -Verb RunAs -WindowStyle Hidden -ArgumentList " + ps(command) +
     " -PassThru -Wait; $p.ExitCode } catch { $errorCode=$_.Exception.GetBaseException(); " +
     " if ($errorCode -is [ComponentModel.Win32Exception]) { $errorCode.NativeErrorCode } else { 'error' } }";
-  const shell = path.join(system, "WindowsPowerShell", "v1.0", "powershell.exe");
   const result = await exec(shell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
     { windowsHide: true, timeout: 180000 });
   if (result.stdout.trim() === "1223") throw new Error("Запрос администратора закрыт без подтверждения");

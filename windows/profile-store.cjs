@@ -309,17 +309,30 @@ class ProfileStore {
 }
 
 async function activate(store, code) {
+  code = code.trim();
   if (!/^\d{6}$/.test(code)) throw new Error("Введите шестизначный код доступа");
-  const { response, bytes } = await fetchSmall("https://route.centv.ru/v1/profiles", {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ platform: "macos", code }),
-  });
+  let reply;
+  try {
+    reply = await fetchSmall("https://route.centv.ru/v1/profiles", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ platform: "macos", code }),
+    });
+  } catch (error) {
+    const cause = error.cause?.code || error.name;
+    if (/CERT|CERTIFICATE|TLS/i.test(cause)) throw new Error("Windows не смогла проверить сертификат route.centv.ru. Проверьте дату и время компьютера.");
+    throw new Error("Нет соединения с route.centv.ru. Проверьте интернет или импортируйте ZIP-комплект.");
+  }
+  const { response, bytes } = reply;
   if (response.status === 401) throw new Error("Код доступа не принят");
   if (response.status === 429) throw new Error("Слишком много попыток. Попробуйте позже");
   if (!response.ok || !response.headers.get("content-type")?.startsWith("application/zip")) {
-    throw new Error("Сервер выдачи профилей недоступен");
+    throw new Error(`Сервер выдачи профилей ответил HTTP ${response.status} без ZIP-комплекта`);
   }
-  return store.importZip(bytes);
+  try { return await store.importZip(bytes); }
+  catch (error) {
+    if (!error.code && !(error instanceof SyntaxError) && /[А-Яа-яЁё]/.test(error.message)) throw error;
+    throw new Error("Сервер выдал ZIP-комплект, который не удалось импортировать. Попробуйте импортировать ZIP вручную.");
+  }
 }
 
 module.exports = { ProfileStore, activate, engineFor, profilePath, parse, hostOf, max };

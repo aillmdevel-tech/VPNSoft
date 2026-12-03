@@ -48,6 +48,7 @@ async function open() {
   const desktopKey = randomUUID();
   const autoConnect = process.argv.includes("--startup");
   const broker = isInstalledClient() ? new WindowsBroker() : null;
+  const setupTun = !!broker && process.argv.includes("--setup-complete");
   const pickApplications = async () => {
     const selection = await dialog.showOpenDialog(window, {
       title: "Программы, которым нужен VPN",
@@ -63,7 +64,7 @@ async function open() {
     setTimeout(() => app.quit(), 200);
   };
   service = await startService({ desktop: true, desktopKey, autoConnect, broker, pickApplications,
-    install, resumeAtLaunch: process.argv.includes("--resume-vpn") });
+    install, setupTun, resumeAtLaunch: process.argv.includes("--resume-vpn") });
   if (app.isPackaged) app.setLoginItemSettings({
     openAtLogin: true,
     name: "VPNSoftJourney",
@@ -139,10 +140,9 @@ async function open() {
 
 if (app.isPackaged && process.argv.includes("--install-service")) {
   app.whenReady().then(async () => {
-    if (!isInstalled()) await installService();
-    await dialog.showMessageBox({ type: "info", title, message: "Служба VPNSoft установлена",
-      detail: "При следующем открытии VPNSoft загрузит установленную версию." });
-    app.exit(0);
+    await installService();
+    app.relaunch({ execPath: installedExe, args: ["--setup-complete"] });
+    app.quit();
   }).catch(error => {
     dialog.showErrorBox(title, error.message);
     app.exit(1);
@@ -169,7 +169,8 @@ if (app.isPackaged && process.argv.includes("--install-service")) {
   app.whenReady().then(open).catch(error => {
     dialog.showErrorBox(title, error.code === "EADDRINUSE"
       ? "Порт 17681 занят. Закройте предыдущий экземпляр VPNSoft."
-      : "Не удалось открыть приложение. Проверьте, что файлы рядом с VPNSoft.exe на месте.");
+      : error.code === "VPNSOFT_SETUP" ? error.message
+        : "Не удалось открыть приложение. Проверьте, что файлы рядом с VPNSoft.exe на месте.");
     app.quit();
   });
 }
