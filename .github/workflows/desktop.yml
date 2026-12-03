@@ -1,0 +1,70 @@
+name: Desktop builds
+
+on:
+  pull_request:
+  push:
+    branches: [main, 'desktop/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Fetch and verify Windows build inputs
+        run: ./windows/fetch-build-inputs.ps1 -Destination build/inputs
+      - name: Package Windows x64
+        run: ./build-windows.ps1 -Engines build/inputs/engines -ElectronRuntime build/inputs/electron -OutputDir build/VPNSoft-Windows-x64
+      - name: Smoke-test Windows host
+        run: node windows/smoke-test.cjs build/VPNSoft-Windows-x64
+      - name: Archive the Windows application
+        run: Compress-Archive -LiteralPath build/VPNSoft-Windows-x64 -DestinationPath build/VPNSoft-Windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VPNSoft-Windows-x64
+          path: build/VPNSoft-Windows-x64.zip
+          compression-level: 0
+
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: Test core on macOS
+        run: GO111MODULE=off go test .
+      - name: Fetch engines from the upstream 0.53 build
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/upstream
+          curl --fail --location --retry 3 https://route.centv.ru/route-macos.zip -o build/upstream.zip
+          printf '%s  %s\n' 46ac89e70fbcd4f95db968e35856b3429a139687caaf15696b4d520f4c480905 build/upstream.zip | shasum -a 256 -c -
+          ditto -x -k build/upstream.zip build/upstream
+          set -- build/upstream/*.app/Contents/Resources/engines
+          test "$#" -eq 1 && test -d "$1"
+          zsh ./build_macos.zsh "$1" build/macos
+      - name: Verify the application bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          app=build/macos/Маршрут.app
+          codesign --verify --deep --strict "$app"
+          test "$(lipo -archs "$app/Contents/MacOS/Route")" = arm64
+          "$app/Contents/Resources/route-client" -h >/dev/null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Route-macOS-arm64
+          path: build/macos/Route-macOS-arm64.zip
+          compression-level: 0

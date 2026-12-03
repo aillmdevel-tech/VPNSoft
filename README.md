@@ -2,6 +2,27 @@
 
 Прототип VPN для Android с маршрутизацией для Telegram и ChatGPT. Сетевое ядро также запускается на Mac с Apple Silicon как локальный SOCKS5-прокси по адресу `127.0.0.1:17680`. Оно оставляет системное подключение Mac в прежнем состоянии.
 
+## Сборки для компьютера
+
+В GitHub Actions откройте завершённый запуск **Desktop builds** и скачайте нужный архив из раздела **Artifacts**. [Сценарий сборки](.github/workflows/desktop.yml)
+
+| Платформа | Архив | Запуск |
+| --- | --- | --- |
+| Windows 10/11 x64 | `VPNSoft-Windows-x64.zip` | Распакуйте всю папку и откройте `VPNSoft.exe`. См. [инструкцию для Windows](windows/README-EXE.md). |
+| macOS 13+ на Apple Silicon | `Route-macOS-arm64.zip` | Распакуйте архив и откройте `Маршрут.app`. CI-сборка для проверки подписана ad hoc. Для публичного распространения требуется подпись Developer ID и нотариализация. |
+
+Для подключения импортируйте свой профиль или приватный ZIP-комплект. Архивы приложения не содержат профилей и ключей.
+
+Для сборки Windows на Windows x64 установите Node.js 24 и .NET 10 SDK, затем выполните в PowerShell:
+
+```powershell
+./windows/fetch-build-inputs.ps1 -Destination build/inputs
+./build-windows.ps1 -Engines build/inputs/engines -ElectronRuntime build/inputs/electron -OutputDir build/VPNSoft-Windows-x64
+node windows/smoke-test.cjs build/VPNSoft-Windows-x64
+```
+
+Сценарий загрузки сверяет SHA-256 архивов Windows. Проверка macOS использует движки из официального комплекта 0.53, сверенного по SHA-256. При смене upstream-версии или архива обновите закреплённый хеш либо передайте каталог собственных проверенных движков в `build_macos.zsh`.
+
 ## Планета и персонажи
 
 Кнопка «Серверы» или горизонтальный свайп по сцене открывает 3D-глобус. Вращайте его свайпом или перетаскиванием. «К серверам» возвращает исходный вид. Метки вычисляются по координатам города и скрываются на обратной стороне планеты. Текущие подсети Софии, Цюриха и Кишинёва определяются по [геоданным AlexHost](https://alexhost.com/alexhost_geofeed.csv). Контуры суши взяты из [Natural Earth](https://www.naturalearthdata.com/downloads/110m-physical-vectors/110m-land/). Профили без подтверждённой локации остаются доступны в списке.

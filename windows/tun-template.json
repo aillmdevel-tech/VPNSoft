@@ -1,0 +1,25 @@
+{
+  "log": { "level": "warn", "timestamp": true },
+  "dns": {
+    "servers": [{ "type": "https", "tag": "secure-dns", "server": "1.1.1.1", "tls": { "server_name": "cloudflare-dns.com" }, "detour": "journey" }],
+    "final": "secure-dns"
+  },
+  "inbounds": [{
+    "type": "tun",
+    "tag": "windows-tun",
+    "interface_name": "VPNSoft-TUN",
+    "address": ["198.19.247.1/30", "fd9a:5ee8:81f1::1/126"],
+    "mtu": 1400,
+    "stack": "mixed",
+    "auto_route": true,
+    "strict_route": true,
+    "dns_mode": "hijack",
+    "route_address": ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"],
+    "route_exclude_address": [
+      "10.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16",
+      "224.0.0.0/4", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8"
+    ]
+  }],
+  "outbounds": [{ "type": "socks", "tag": "journey", "server": "127.0.0.1", "server_port": 17680, "version": "5" }],
+  "route": { "rules": [{ "port": 53, "action": "hijack-dns" }], "final": "journey" }
+}
