@@ -6,7 +6,7 @@
 
 | Платформа | Скачивание | Запуск |
 | --- | --- | --- |
-| Windows 10/11 x64 | [Скачать ZIP с VPNSoft.exe и движками](https://github.com/aillmdevel-tech/VPNSoft/releases/download/desktop-preview-fb51603/VPNSoft-Windows-x64.zip) | Распакуйте всю папку и откройте `VPNSoft.exe`. [Инструкция для Windows](windows/README-EXE.md) |
+| Windows 10/11 x64 | [Скачать ZIP с установщиком TUN, VPNSoft.exe и движками](https://github.com/aillmdevel-tech/VPNSoft/releases/download/desktop-setup-ee4f55d/VPNSoft-Windows-x64-Setup.zip) | Распакуйте ZIP и запустите `Setup-VPNSoft.cmd`. [Инструкция для Windows](windows/README-EXE.md) |
 | macOS 13+ на Apple Silicon | [Скачать официальный ZIP macOS 0.53](https://route.centv.ru/route-macos.zip) | Распакуйте архив и откройте `Маршрут.app`. |
 | Android 9+ | [Скачать официальный APK 0.53](https://route.centv.ru/route.apk) | Откройте скачанный APK на телефоне. |
 
