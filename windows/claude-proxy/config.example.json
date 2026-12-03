@@ -1,0 +1,5 @@
+{
+  "primaryServer": "192.0.2.10",
+  "exitServer": "198.51.100.10",
+  "profileId": "your-exit-xhttp-profile-id"
+}
