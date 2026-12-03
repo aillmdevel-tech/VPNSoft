@@ -2,16 +2,19 @@
 
 Прототип VPN для Android с маршрутизацией для Telegram и ChatGPT. Сетевое ядро также запускается на Mac с Apple Silicon как локальный SOCKS5-прокси по адресу `127.0.0.1:17680`. Оно оставляет системное подключение Mac в прежнем состоянии.
 
-## Сборки для компьютера
+## Скачать полные сборки
 
-В GitHub Actions откройте завершённый запуск **Desktop builds** и скачайте нужный архив из раздела **Artifacts**. [Сценарий сборки](.github/workflows/desktop.yml)
-
-| Платформа | Архив | Запуск |
+| Платформа | Скачивание | Запуск |
 | --- | --- | --- |
-| Windows 10/11 x64 | `VPNSoft-Windows-x64.zip` | Распакуйте всю папку и откройте `VPNSoft.exe`. См. [инструкцию для Windows](windows/README-EXE.md). |
-| macOS 13+ на Apple Silicon | `Route-macOS-arm64.zip` | Распакуйте архив и откройте `Маршрут.app`. CI-сборка для проверки подписана ad hoc. Для публичного распространения требуется подпись Developer ID и нотариализация. |
+| Windows 10/11 x64 | [Скачать ZIP с VPNSoft.exe и движками](https://github.com/aillmdevel-tech/VPNSoft/releases/download/desktop-preview-fb51603/VPNSoft-Windows-x64.zip) | Распакуйте всю папку и откройте `VPNSoft.exe`. [Инструкция для Windows](windows/README-EXE.md) |
+| macOS 13+ на Apple Silicon | [Скачать официальный ZIP macOS 0.53](https://route.centv.ru/route-macos.zip) | Распакуйте архив и откройте `Маршрут.app`. |
+| Android 9+ | [Скачать официальный APK 0.53](https://route.centv.ru/route.apk) | Откройте скачанный APK на телефоне. |
 
 Для подключения импортируйте свой профиль или приватный ZIP-комплект. Архивы приложения не содержат профилей и ключей.
+
+## Сборка из исходников
+
+Архивы для проверки доступны в разделе **Artifacts** завершённых запусков **Desktop builds**. Сборка macOS для проверки подписана ad hoc. Для публичного распространения новой сборки macOS требуются подпись Developer ID и нотариализация. [Сценарий сборки](.github/workflows/desktop.yml)
 
 Для сборки Windows на Windows x64 установите Node.js 24 и .NET 10 SDK, затем выполните в PowerShell:
 
